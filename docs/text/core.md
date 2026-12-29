@@ -53,6 +53,7 @@
 | Метод | Путь | Описание |
 |-------|------|----------|
 | `GET` | `/health` | Проверка живости ядра |
+| `GET` | `/api/robots` | Список роботов: реестр `data/robots.json` и известные chipper роботы из `data/chipper/jdocs/botSdkInfo.json` |
 | `GET` | `/api/plugins` | Список плагинов: статус, методы, порты, зависимости, схема настроек |
 | `GET` | `/api/plugins/{name}` | Информация о плагине |
 | `POST` | `/api/plugins` | Установка плагина: `{"url": "https://.../plugin.git"}` |
