@@ -126,3 +126,37 @@ def test_ble_wifi_status_and_reset_onboarding() -> None:
     assert reset_onboarding.json() == {"result": "done"}
     assert any(path == "/api-ble/get_wifi_status" for path, _form in calls)
     assert any(path == "/api-ble/reset_onboarding" for path, _form in calls)
+
+
+def test_ble_network_status_endpoint() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api-ble/network-status":
+            return httpx.Response(
+                200,
+                json={
+                    "last_seen": "2026-12-29T22:00:00Z",
+                    "remote_addr": "192.168.1.50",
+                    "source": "http-check",
+                },
+            )
+        return httpx.Response(404, text="not found")
+
+    unused = Path("unused")
+    settings = Settings(plugins_dir=unused, data_dir=unused)
+    app = create_app(
+        settings=settings,
+        engine=FakeEngine(),
+        chipper_client=ChipperClient(
+            "http://chipper", transport=httpx.MockTransport(handler)
+        ),
+    )
+    client = TestClient(app)
+
+    response = client.get("/api/robots/ble/network-status")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "last_seen": "2026-12-29T22:00:00Z",
+        "remote_addr": "192.168.1.50",
+        "source": "http-check",
+    }
