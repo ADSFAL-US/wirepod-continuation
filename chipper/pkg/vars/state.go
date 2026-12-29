@@ -4,6 +4,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/wirepod-continuation/chipper/pkg/logger"
 )
 
 type RobotContact struct {
@@ -19,18 +21,34 @@ var (
 	rinfoMu       sync.Mutex
 	recurringInfo []RecurringInfoStore
 
-	contactMu        sync.Mutex
-	lastRobotContact RobotContact
+	contactMu            sync.Mutex
+	lastRobotContact     RobotContact
+	lastRobotContactLog  time.Time
+	lastRobotLogSource   string
+	lastRobotLogAddr     string
 )
 
 func RecordRobotContact(source, remoteAddr string) {
+	now := time.Now().UTC()
 	contactMu.Lock()
 	lastRobotContact = RobotContact{
-		LastSeen:   time.Now().UTC().Format(time.RFC3339),
+		LastSeen:   now.Format(time.RFC3339),
 		RemoteAddr: remoteAddr,
 		Source:     source,
 	}
+	shouldLog := source != lastRobotLogSource ||
+		remoteAddr != lastRobotLogAddr ||
+		lastRobotContactLog.IsZero() ||
+		now.Sub(lastRobotContactLog) >= time.Minute
+	if shouldLog {
+		lastRobotContactLog = now
+		lastRobotLogSource = source
+		lastRobotLogAddr = remoteAddr
+	}
 	contactMu.Unlock()
+	if shouldLog {
+		logger.Println("Robot network contact: source=" + source + " addr=" + remoteAddr)
+	}
 }
 
 func GetRobotContact() RobotContact {
