@@ -249,6 +249,7 @@ def test_library_plugin_conflict_and_reset(tmp_path: Path):
 
     (plugin_dir / "app.py").write_text("local", encoding="utf-8")
     push_change(tmp_path, remote, {"wirepod-demo/app.py": "v2"})
+    updater._plugin_check_at -= 11
 
     checked = updater.check_plugins()
     assert checked["wirepod-demo"].status == "conflict"
@@ -292,6 +293,38 @@ def test_standalone_plugin_git_update_and_conflict_reset(tmp_path: Path):
     assert (plugin_dir / "Dockerfile").read_text(encoding="utf-8") == "FROM scratch\n# v2\n"
     assert pm.restarted == ["wirepod-custom", "wirepod-custom"]
     assert updater.check_plugins()["wirepod-custom"].status == "up_to_date"
+
+
+def test_plugin_update_check_is_cached_for_short_ttl(tmp_path: Path, monkeypatch):
+    library_files = {"wirepod-demo/Dockerfile": "FROM scratch\n", "wirepod-demo/app.py": "v1"}
+    remote = make_bare_remote(tmp_path, "library", library_files)
+    plugins_dir = tmp_path / "plugins"
+    plugin_dir = plugins_dir / "wirepod-demo"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (plugin_dir / "app.py").write_text("v1", encoding="utf-8")
+    updater, *_rest = make_update_manager(
+        tmp_path,
+        plugins_dir=plugins_dir,
+        library_url=remote.as_uri(),
+    )
+    calls = {"count": 0}
+    original = updater._library_cache
+
+    def counting_library_cache():
+        calls["count"] += 1
+        return original()
+
+    monkeypatch.setattr(updater, "_library_cache", counting_library_cache)
+
+    first = updater.check_plugins()
+    second = updater.check_plugins()
+    assert calls["count"] == 1
+    assert first["wirepod-demo"].status == second["wirepod-demo"].status
+
+    updater._plugin_check_at -= 11
+    updater.check_plugins()
+    assert calls["count"] == 2
 
 
 def test_nightly_release_switches_core_and_library_channels(tmp_path: Path):

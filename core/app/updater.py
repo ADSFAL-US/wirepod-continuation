@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any, Protocol
 
 from .config import Settings
@@ -33,7 +34,8 @@ IGNORED_DIRS = {
     "venv",
 }
 IGNORED_FILES = {".DS_Store", "Thumbs.db"}
-GIT_TIMEOUT = 120
+GIT_TIMEOUT = 30
+PLUGIN_CHECK_TTL_SECONDS = 10.0
 
 
 class GitError(Exception):
@@ -82,6 +84,8 @@ class UpdateManager:
         self._scheduler: NightlyScheduler | None = None
         self._state_path = settings.data_dir / "updates.json"
         self._state = self._load_state()
+        self._plugin_check_at = 0.0
+        self._plugin_check_names: tuple[str, ...] = ()
 
     def start_scheduler(self) -> None:
         with self._lock:
@@ -221,6 +225,7 @@ class UpdateManager:
                 self._state.settings["plugins_auto_update"] = bool(plugins_auto_update)
             if nightly_release is not None:
                 self._state.settings["nightly_release"] = bool(nightly_release)
+            self._plugin_check_at = 0.0
             self._save_state()
             return UpdateSettings.model_validate(self._state.settings)
 
@@ -675,7 +680,22 @@ class UpdateManager:
 
     def check_plugins(self) -> dict[str, UpdateStatus]:
         with self._op_lock:
-            names = self._installed_plugins()
+            names = tuple(self._installed_plugins())
+            now = monotonic()
+            if (
+                names == self._plugin_check_names
+                and self._plugin_check_at > 0
+                and now - self._plugin_check_at < PLUGIN_CHECK_TTL_SECONDS
+            ):
+                with self._lock:
+                    cached = {
+                        name: UpdateStatus.model_validate(self._state.plugins[name])
+                        for name in names
+                        if name in self._state.plugins
+                    }
+                if len(cached) == len(names):
+                    return cached
+            logger.info("checking plugin updates for %d plugins", len(names))
             cache: Path | None = None
             commit = ""
             library_error: GitError | None = None
@@ -687,6 +707,7 @@ class UpdateManager:
                     cache, commit = self._library_cache()
                 except GitError as exc:
                     library_error = exc
+                    logger.warning("cannot refresh plugin library: %s", exc)
             results: dict[str, UpdateStatus] = {}
             for name in names:
                 plugin_dir = self.settings.plugins_dir / name
@@ -742,6 +763,8 @@ class UpdateManager:
                             "conflict_detail": "",
                         },
                     )
+            self._plugin_check_names = names
+            self._plugin_check_at = monotonic()
             return results
 
     def _restart_plugin(self, name: str) -> str | None:
@@ -755,6 +778,7 @@ class UpdateManager:
 
     def update_plugin(self, name: str, *, force: bool = False) -> UpdateStatus:
         with self._op_lock:
+            self._plugin_check_at = 0.0
             plugin_dir = self.settings.plugins_dir / name
             if not plugin_dir.is_dir():
                 raise PluginUpdateNotFound(name)
