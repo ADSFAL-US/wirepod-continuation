@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 from app.plugins import (
@@ -10,7 +11,7 @@ from app.plugins import (
     PluginManager,
     PluginStatus,
 )
-from conftest import write_plugin
+from conftest import FakeEngine, write_plugin
 
 
 def make_manager(settings, engine):
@@ -246,3 +247,42 @@ def test_unknown_plugin_raises(settings, engine):
 
     with pytest.raises(PluginError, match="not found"):
         manager.start_plugin("ghost")
+
+
+def test_bootstrap_prioritizes_wui_and_mdns(settings, engine):
+    for name in ("alpha", "wirepod-agent-server", "wirepod-mdns", "wirepod-wui", "zeta"):
+        write_plugin(settings.plugins_dir, name)
+    manager = make_manager(settings, engine)
+
+    manager.bootstrap()
+
+    runs = [call[1] for call in engine.calls if call[0] == "run"]
+    assert runs[:2] == ["wirepod-wui", "wirepod-mdns"]
+    assert runs[2:] == ["alpha", "wirepod-agent-server", "zeta"]
+
+
+class GatedEngine(FakeEngine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.build_started = threading.Event()
+        self.release_build = threading.Event()
+
+    def build_image(self, context_dir, tag):
+        self.build_started.set()
+        assert self.release_build.wait(5)
+        super().build_image(context_dir, tag)
+
+
+def test_start_background_exposes_state_while_building(settings):
+    engine = GatedEngine()
+    write_plugin(settings.plugins_dir, "alpha")
+    manager = make_manager(settings, engine)
+
+    manager.start_background()
+
+    assert engine.build_started.wait(2)
+    assert manager.plugin_names() == ["alpha"]
+    assert manager.state("alpha").status == PluginStatus.BUILDING
+    engine.release_build.set()
+    assert manager.wait_bootstrap(2)
+    assert manager.state("alpha").status == PluginStatus.RUNNING
