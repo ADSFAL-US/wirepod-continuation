@@ -118,11 +118,13 @@ class UpdateStatus(BaseModel):
 class UpdateSettings(BaseModel):
     core_auto_update: bool = True
     plugins_auto_update: bool = True
+    nightly_release: bool = False
 
 
 class UpdateSettingsUpdate(BaseModel):
     core_auto_update: bool | None = None
     plugins_auto_update: bool | None = None
+    nightly_release: bool | None = None
 
 
 class ConflictInfo(BaseModel):
