@@ -35,10 +35,17 @@ services:
       WIREPOD_PLUGIN_PORT: "8000"
       WIREPOD_CORE_URL: http://core:8000
       WIREPOD_CHIPPER_URL: http://chipper:8080
+      WIREPOD_REPO_DIR: /repo
+      WIREPOD_CORE_BRANCH: main
+      WIREPOD_CORE_IMAGE: wirepod/vectorpod-core:local
+      WIREPOD_CORE_CONTAINER: vectorpod-core
+      WIREPOD_PLUGIN_LIBRARY_URL: https://github.com/ADSFAL-US/wirepod-continuation-base-plugins-library.git
+      WIREPOD_PLUGIN_LIBRARY_BRANCH: main
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - ./:/repo
       - ./plugins:/app/plugins
       - ./data:/app/data
     networks:

@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 from fastapi import Body, FastAPI, HTTPException, status
+from fastapi.responses import FileResponse
 
 from .chipper_client import ChipperClient, ChipperError
 from .config import Settings
@@ -42,7 +43,12 @@ from .schemas import (
     PluginInfo,
     PortInfo,
     RobotInfo,
+    UpdateSettings,
+    UpdateSettingsUpdate,
+    UpdatesOverview,
+    UpdateStatus,
 )
+from .updater import PluginUpdateNotFound, UpdateManager
 
 
 def configure_logging() -> None:
@@ -100,6 +106,7 @@ def create_app(
     proxy: PluginProxy | None = None,
     installer: PluginInstaller | None = None,
     chipper_client: ChipperClient | None = None,
+    updater: UpdateManager | None = None,
 ) -> FastAPI:
     configure_logging()
     settings = settings or Settings.from_env()
@@ -110,11 +117,16 @@ def create_app(
     resolver = OptionResolver(proxy)
     installer = installer or PluginInstaller(settings.plugins_dir)
     chipper = chipper_client or ChipperClient(settings.chipper_url)
+    updater = updater or UpdateManager(settings, plugin_manager=manager, engine=engine)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await asyncio.to_thread(manager.start_background)
-        yield
+        updater.start_scheduler()
+        try:
+            yield
+        finally:
+            updater.stop_scheduler()
 
     app = FastAPI(title="vectorpod-core", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
@@ -122,6 +134,7 @@ def create_app(
     app.state.options_store = options_store
     app.state.proxy = proxy
     app.state.installer = installer
+    app.state.updater = updater
 
     def require_plugin(name: str) -> None:
         if not manager.has_plugin(name):
@@ -246,6 +259,88 @@ def create_app(
     def get_plugin(name: str) -> PluginInfo:
         require_plugin(name)
         return _build_plugin_info(manager, name)
+
+    def plugin_directory(name: str):
+        require_plugin(name)
+        manifest = manager.get_manifest_or_none(name)
+        if manifest is not None:
+            return manifest.directory
+        return settings.plugins_dir / name
+
+    @app.get("/api/plugins/{name}/readme")
+    def get_plugin_readme(name: str) -> dict[str, str]:
+        directory = plugin_directory(name)
+        try:
+            candidates = sorted(
+                entry
+                for entry in directory.iterdir()
+                if entry.is_file() and entry.name.lower() == "readme.md"
+            )
+        except OSError:
+            candidates = []
+        if not candidates:
+            return {"content": ""}
+        try:
+            content = candidates[0].read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            content = ""
+        return {"content": content}
+
+    @app.get("/api/plugins/{name}/logo")
+    def get_plugin_logo(name: str) -> FileResponse:
+        directory = plugin_directory(name)
+        logo = directory / "logo.png"
+        if not logo.is_file():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="logo not found")
+        return FileResponse(logo, media_type="image/png")
+
+    @app.get("/api/updates", response_model=UpdatesOverview)
+    def get_updates() -> UpdatesOverview:
+        return updater.overview()
+
+    @app.put("/api/updates/settings", response_model=UpdateSettings)
+    def update_update_settings(body: UpdateSettingsUpdate) -> UpdateSettings:
+        return updater.update_settings(
+            core_auto_update=body.core_auto_update,
+            plugins_auto_update=body.plugins_auto_update,
+            nightly_release=body.nightly_release,
+        )
+
+    @app.post("/api/updates/core/check", response_model=UpdateStatus)
+    def check_core_update() -> UpdateStatus:
+        return updater.check_core()
+
+    @app.post("/api/updates/core/update", response_model=UpdateStatus)
+    def update_core() -> UpdateStatus:
+        return updater.update_core()
+
+    @app.post("/api/updates/core/reset", response_model=UpdateStatus)
+    def reset_core_update() -> UpdateStatus:
+        return updater.reset_core()
+
+    @app.post("/api/updates/plugins/check", response_model=dict[str, UpdateStatus])
+    def check_plugin_updates() -> dict[str, UpdateStatus]:
+        return updater.check_plugins()
+
+    @app.post("/api/plugins/{name}/update", response_model=UpdateStatus)
+    def update_plugin(name: str) -> UpdateStatus:
+        require_plugin(name)
+        try:
+            return updater.update_plugin(name)
+        except PluginUpdateNotFound as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=f"plugin '{name}' not found"
+            ) from exc
+
+    @app.post("/api/plugins/{name}/update/reset", response_model=UpdateStatus)
+    def reset_plugin_update(name: str) -> UpdateStatus:
+        require_plugin(name)
+        try:
+            return updater.reset_plugin(name)
+        except PluginUpdateNotFound as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=f"plugin '{name}' not found"
+            ) from exc
 
     @app.get("/api/plugins/{name}/options", response_model=OptionsResponse)
     def get_options(name: str) -> OptionsResponse:

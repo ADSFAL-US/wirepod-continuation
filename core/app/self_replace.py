@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import copy
+import os
+import time
+import uuid
+
+
+class DockerSelfUpdater:
+    """Recreate the core container from a freshly built image via a helper container."""
+
+    def __init__(self, container_name: str) -> None:
+        self._container_name = container_name
+
+    def replace(self, image: str) -> None:
+        import docker
+
+        client = docker.from_env()
+        client.containers.get(self._container_name)
+        helper_name = f"wirepod-core-replace-{uuid.uuid4().hex[:8]}"
+        client.containers.run(
+            image=image,
+            command=["python", "-m", "app.self_replace", self._container_name, image],
+            name=helper_name,
+            detach=True,
+            remove=True,
+            volumes={"/var/run/docker.sock": {"bind": "/var/run/docker.sock", "mode": "rw"}},
+            environment={"WIREPOD_SELF_REPLACE_DELAY": "1.5"},
+        )
+
+
+def _networking_config(client, attrs: dict):
+    networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+    endpoints: dict[str, object] = {}
+    for network_name, endpoint in networks.items():
+        aliases = [alias for alias in (endpoint.get("Aliases") or []) if alias]
+        endpoints[network_name] = client.api.create_endpoint_config(aliases=aliases)
+    if not endpoints:
+        return None
+    return client.api.create_networking_config(endpoints)
+
+
+def replace_container(client, name: str, image: str) -> None:
+    old = client.containers.get(name)
+    attrs = old.attrs
+    config = attrs.get("Config") or {}
+    host_config = copy.deepcopy(attrs.get("HostConfig") or {})
+    next_name = f"{name}-next-{uuid.uuid4().hex[:8]}"
+    backup_name = f"{name}-old-{uuid.uuid4().hex[:8]}"
+    created = client.api.create_container(
+        image=image,
+        command=config.get("Cmd"),
+        name=next_name,
+        host_config=host_config,
+        networking_config=_networking_config(client, attrs),
+        environment=config.get("Env"),
+        labels=config.get("Labels"),
+        user=config.get("User"),
+        working_dir=config.get("WorkingDir"),
+        entrypoint=config.get("Entrypoint"),
+        tty=bool(config.get("Tty", False)),
+        stdin_open=bool(config.get("OpenStdin", False)),
+        stop_signal=config.get("StopSignal"),
+        healthcheck=config.get("Healthcheck"),
+    )
+    replacement = client.containers.get(created["Id"])
+    old.stop(timeout=10)
+    old.rename(backup_name)
+    replacement.rename(name)
+    try:
+        replacement.start()
+    except Exception:
+        try:
+            replacement.rename(next_name)
+        except Exception:
+            # best-effort rollback: keep the original error from start() instead
+            pass
+        backup = client.containers.get(backup_name)
+        try:
+            backup.rename(name)
+            backup.start()
+        except Exception:
+            # best-effort rollback: if restoring the old container fails there is
+            # nothing else we can do from inside the helper container
+            pass
+        raise
+    client.containers.get(backup_name).remove(force=True)
+
+
+def main() -> None:
+    import sys
+
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: python -m app.self_replace <container> <image>")
+    name, image = sys.argv[1], sys.argv[2]
+    delay = float(os.environ.get("WIREPOD_SELF_REPLACE_DELAY", "1.5"))
+    if delay > 0:
+        time.sleep(delay)
+    import docker
+
+    replace_container(docker.from_env(), name, image)
+
+
+if __name__ == "__main__":
+    main()

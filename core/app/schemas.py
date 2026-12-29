@@ -103,3 +103,39 @@ class BleActionResult(BaseModel):
 class MethodCallResponse(BaseModel):
     status_code: int
     body: Any
+
+
+class UpdateStatus(BaseModel):
+    status: str = "idle"
+    current: str | None = None
+    latest: str | None = None
+    last_checked: str | None = None
+    message: str = ""
+    conflict: bool = False
+    conflict_detail: str = ""
+
+
+class UpdateSettings(BaseModel):
+    core_auto_update: bool = True
+    plugins_auto_update: bool = True
+    nightly_release: bool = False
+
+
+class UpdateSettingsUpdate(BaseModel):
+    core_auto_update: bool | None = None
+    plugins_auto_update: bool | None = None
+    nightly_release: bool | None = None
+
+
+class ConflictInfo(BaseModel):
+    target: str
+    kind: str
+    message: str
+    detail: str = ""
+
+
+class UpdatesOverview(BaseModel):
+    settings: UpdateSettings
+    core: UpdateStatus = Field(default_factory=UpdateStatus)
+    plugins: dict[str, UpdateStatus] = Field(default_factory=dict)
+    conflicts: list[ConflictInfo] = Field(default_factory=list)
