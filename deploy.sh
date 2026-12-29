@@ -103,8 +103,6 @@ PLUGIN_NAMES=(
   "wirepod-wui"
   "wirepod-mdns"
   "wirepod-agent-server"
-  "wirepod-sr-library"
-  "wirepod-tts-library"
   "wirepod-openai-provider"
   "wirepod-lmstudio-provider"
   "wirepod-openrouter-provider"
@@ -114,14 +112,12 @@ PLUGIN_DESCRIPTIONS=(
   "Веб-интерфейс управления (рекомендуется)"
   "mDNS, локальные домены и nginx-маршрутизация (host network)"
   "Агентная среда: tool calls, MCP"
-  "Распознавание речи (Vosk / Whisper)"
-  "Синтез речи и пост-обработка голоса"
   "Провайдер OpenAI для agent-server"
   "Провайдер LM Studio для agent-server"
   "Провайдер OpenRouter для agent-server"
   "Провайдер DeepSeek для agent-server"
 )
-PLUGIN_DEFAULTS=(1 1 1 1 1 0 0 0 0)
+PLUGIN_DEFAULTS=(1 1 1 0 0 0 0)
 
 PLUGIN_LIBRARY_DIR=""
 prepare_plugin_library() {
