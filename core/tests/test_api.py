@@ -207,3 +207,44 @@ def test_install_plugin_endpoint(settings, engine):
     info = response.json()
     assert info["name"] == "installed"
     assert info["status"] == "running"
+
+
+def test_updates_overview_and_settings_endpoint(settings, engine):
+    with build_client(settings, engine) as client:
+        initial = client.get("/api/updates")
+        updated = client.put(
+            "/api/updates/settings",
+            json={"core_auto_update": False, "plugins_auto_update": True},
+        )
+        after = client.get("/api/updates")
+
+    assert initial.status_code == 200
+    payload = initial.json()
+    assert payload["settings"] == {
+        "core_auto_update": True,
+        "plugins_auto_update": True,
+    }
+    assert payload["core"]["status"] == "idle"
+    assert payload["plugins"] == {}
+    assert payload["conflicts"] == []
+    assert updated.status_code == 200
+    assert updated.json()["core_auto_update"] is False
+    assert after.json()["settings"]["core_auto_update"] is False
+
+
+def test_plugin_readme_and_logo_endpoints(settings, engine):
+    directory = write_plugin(settings.plugins_dir, "demo")
+    (directory / "README.md").write_text("# Demo\n\nHello\n", encoding="utf-8")
+
+    with build_client(settings, engine) as client:
+        readme = client.get("/api/plugins/demo/readme")
+        missing_logo = client.get("/api/plugins/demo/logo")
+        (directory / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        logo = client.get("/api/plugins/demo/logo")
+
+    assert readme.status_code == 200
+    assert readme.json() == {"content": "# Demo\n\nHello\n"}
+    assert missing_logo.status_code == 404
+    assert logo.status_code == 200
+    assert logo.headers["content-type"].startswith("image/png")
+    assert logo.content.startswith(b"\x89PNG")
