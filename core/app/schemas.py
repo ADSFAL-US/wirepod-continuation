@@ -78,6 +78,12 @@ class RobotInfo(BaseModel):
     status: str = "active"
 
 
+class RobotConnectionInfo(BaseModel):
+    esn: str
+    ip: str
+    guid: str
+
+
 class BleConnectRequest(BaseModel):
     id: int
 
