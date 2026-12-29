@@ -229,6 +229,21 @@ func join(p1, p2 string) string {
 	return filepath.Join(p1, p2)
 }
 
+func ensureDataDirectories() {
+	directories := []struct {
+		path string
+		perm os.FileMode
+	}{
+		{JdocsDir, 0700},
+		{SessionCertPath, 0755},
+	}
+	for _, directory := range directories {
+		if err := os.MkdirAll(directory.path, directory.perm); err != nil {
+			logger.Println("Failed to create data directory " + directory.path + ": " + err.Error())
+		}
+	}
+}
+
 func Init() {
 	logger.Println("Commit SHA: " + CommitSHA)
 	if VarsInited {
@@ -268,6 +283,8 @@ func Init() {
 		os.Mkdir(SessionCertPath, 0755)
 		os.Mkdir(Certs, 0700)
 	}
+
+	ensureDataDirectories()
 
 	if os.Getenv("WEBSERVER_PORT") != "" {
 		if _, err := strconv.Atoi(os.Getenv("WEBSERVER_PORT")); err == nil {
