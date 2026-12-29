@@ -40,6 +40,8 @@ services:
       WIREPOD_CORE_BRANCH: main
       WIREPOD_CORE_IMAGE: wirepod/vectorpod-core:local
       WIREPOD_CORE_CONTAINER: vectorpod-core
+      WIREPOD_CHIPPER_IMAGE: wirepod/chipper:local
+      WIREPOD_CHIPPER_CONTAINER: chipper
       WIREPOD_PLUGIN_LIBRARY_URL: https://github.com/ADSFAL-US/wirepod-continuation-base-plugins-library.git
       WIREPOD_PLUGIN_LIBRARY_BRANCH: main
       WIREPOD_DOH_URL: https://1.1.1.1/dns-query,https://8.8.8.8/resolve
