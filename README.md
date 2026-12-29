@@ -78,9 +78,8 @@
 | Плагин                        | Описание                                                                 |
 |-------------------------------|--------------------------------------------------------------------------|
 | **wirepod-wui**               | Веб-сервер с WUI для настройки компонентов из-под графики                |
+| **wirepod-mdns**              | mDNS, локальные домены и маршрутизация nginx (escapepod.local → chipper, домен панели → WUI) |
 | **wirepod-agent-server**      | Полноценная агентная среда. Поддержка tool calls и MCP, передача запросов внешнему провайдеру |
-| **wirepod-sr-library**        | Speech Recognition. На выбор: **Vosk** или **Whisper**                   |
-| **wirepod-tts-library**       | TTS-модели + пост-обработка речи для максимального приближения к оригинальному голосу |
 | **wirepod-openai-provider**   | Работа с OpenAI API для agent-server                                     |
 | **wirepod-lmstudio-provider** | Работа с LM Studio для agent-server                                      |
 | **wirepod-openrouter-provider** | Работа с OpenRouter для agent-server                                   |
@@ -113,8 +112,7 @@ docker compose up -d --build
 ### Вариант 2 — через Web UI (без SSH)
 
 1. Зайдите в WUI:
-   - `https://0.0.0.0:443` (по умолчанию)
-   - или `https://escapepod.local`
+   - `https://wirepod.local` (домен панели настраивается в плагине `wirepod-mdns`)
    - или по локальному IP `https://192.168.X.Y`
 
 2. В левой панели откройте вкладку **Plugins**.
