@@ -113,6 +113,8 @@ def make_update_manager(
         core_branch="main",
         core_image="wirepod/vectorpod-core:test",
         core_container_name="vectorpod-core",
+        chipper_image="wirepod/chipper:test",
+        chipper_container_name="chipper",
         plugin_library_url=library_url,
         plugin_library_branch="main",
     )
@@ -154,7 +156,12 @@ def test_check_core_reports_update_and_update_rebuilds(tmp_path: Path):
     assert updated.status == "updated"
     assert updated.conflict is False
     assert (repo / "core" / "app" / "main.py").read_text(encoding="utf-8") == "v2\n"
+    assert ("build", "chipper") in engine.calls
     assert ("build", "core") in engine.calls
+    assert ("replace", "chipper", settings.chipper_image) in engine.calls
+    assert engine.calls.index(("build", "chipper")) < engine.calls.index(
+        ("replace", "chipper", settings.chipper_image)
+    )
     assert self_updater.replaced == [settings.core_image]
     assert updater.check_core().status == "up_to_date"
 
@@ -195,7 +202,26 @@ def test_update_core_conflict_then_reset(tmp_path: Path):
     assert (repo / "core" / "app" / "main.py").read_text(encoding="utf-8") == "v2\n"
     assert self_updater.replaced == [settings.core_image]
     assert updater.overview().conflicts == []
-    assert engine.calls and engine.calls[-1] == ("build", "core")
+    assert ("build", "chipper") in engine.calls
+    assert ("build", "core") in engine.calls
+    assert ("replace", "chipper", settings.chipper_image) in engine.calls
+
+
+def test_update_core_does_not_replace_containers_when_chipper_build_fails(tmp_path: Path):
+    remote, repo = setup_core_repo(tmp_path)
+    push_change(tmp_path, remote, {"core/app/main.py": "v2\n"})
+    updater, engine, _pm, self_updater, _settings = make_update_manager(
+        tmp_path, repo_dir=repo
+    )
+    engine.failing_builds.add("chipper")
+
+    status = updater.update_core()
+
+    assert status.status == "error"
+    assert "chipper" in status.message
+    assert ("build", "core") not in engine.calls
+    assert not any(call[0] == "replace" for call in engine.calls)
+    assert self_updater.replaced == []
 
 
 def test_library_plugin_update_and_custom_single_repo_handling(tmp_path: Path):

@@ -576,20 +576,25 @@ class UpdateManager:
                         "current": self._short(current),
                         "latest": self._short(current),
                         "last_checked": self._now(),
-                        "message": "Пересборка ядра…",
+                        "message": "Пересборка ядра и chipper…",
                         "conflict": False,
                         "conflict_detail": "",
                     }
                 )
                 try:
+                    self._engine.build_image(repo / "chipper", self.settings.chipper_image)
                     self._engine.build_image(repo / "core", self.settings.core_image)
+                    self._engine.replace_container(
+                        self.settings.chipper_container_name,
+                        self.settings.chipper_image,
+                    )
                     self._self_updater.replace(self.settings.core_image)
                 except Exception as exc:
-                    logger.exception("failed to rebuild core")
+                    logger.exception("failed to rebuild core or chipper")
                     return self._store_core_state(
                         {
                             "status": "error",
-                            "message": f"Не удалось пересобрать ядро: {exc}",
+                            "message": f"Не удалось пересобрать ядро или chipper: {exc}",
                         }
                     )
                 return self._store_core_state(
@@ -598,7 +603,7 @@ class UpdateManager:
                         "current": self._short(current),
                         "latest": self._short(current),
                         "last_checked": self._now(),
-                        "message": "Ядро обновлено, выполняется перезапуск",
+                        "message": "Ядро и chipper обновлены, выполняется перезапуск ядра",
                         "conflict": False,
                         "conflict_detail": "",
                     }

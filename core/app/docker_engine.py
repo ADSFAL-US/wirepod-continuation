@@ -7,6 +7,8 @@ from typing import Any, Protocol
 import docker
 from docker.errors import DockerException, NotFound
 
+from .self_replace import replace_container
+
 
 @dataclass(frozen=True)
 class ContainerInfo:
@@ -23,6 +25,8 @@ class ContainerEngine(Protocol):
     def ensure_network(self) -> None: ...
 
     def build_image(self, context_dir: Path, tag: str) -> None: ...
+
+    def replace_container(self, name: str, image: str) -> None: ...
 
     def run_container(
         self,
@@ -68,6 +72,12 @@ class DockerEngine:
                     raise DockerEngineError(str(chunk["error"]))
         except DockerException as exc:
             raise DockerEngineError(f"build failed for {tag}: {exc}") from exc
+
+    def replace_container(self, name: str, image: str) -> None:
+        try:
+            replace_container(self.client, name, image)
+        except DockerException as exc:
+            raise DockerEngineError(f"failed to replace container {name}: {exc}") from exc
 
     def run_container(
         self,
