@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/godbus/dbus/v5"
 	"github.com/kercre123/vector-bluetooth/ble"
 	"github.com/wirepod-continuation/chipper/pkg/logger"
 	"github.com/wirepod-continuation/chipper/pkg/vars"
@@ -144,7 +145,24 @@ func initBLE() error {
 	return nil
 }
 
+func initBLEWithRecovery(initFn func() error, recoverFn func()) error {
+	err := initFn()
+	if err == nil {
+		logger.Println("BLE initialized")
+		return nil
+	}
+	logger.Println("BLE init error: " + err.Error())
+	recoverFn()
+	if retryErr := initFn(); retryErr != nil {
+		logger.Println("BLE init retry error: " + retryErr.Error())
+		return retryErr
+	}
+	logger.Println("BLE initialized after recovery")
+	return nil
+}
+
 func resetBLE() error {
+	stopDiscoveryKeepAlive()
 	if bleClient == nil {
 		return nil
 	}
@@ -155,7 +173,14 @@ func resetBLE() error {
 	return closeBLEClient(client)
 }
 
+func ensureDiscoveryKeepAlive() {
+	if err := startDiscoveryKeepAlive(); err != nil {
+		logger.Println("BLE discovery keepalive error: " + err.Error())
+	}
+}
+
 func ScanForVectors(client *ble.VectorBLE) ([]VectorsBle, error) {
+	ensureDiscoveryKeepAlive()
 	resp, err := client.Scan()
 	if err != nil {
 		return nil, err
@@ -171,6 +196,8 @@ func ScanForVectors(client *ble.VectorBLE) ([]VectorsBle, error) {
 	return returnDevices, nil
 }
 
+const bleConnectTimeout = 30 * time.Second
+
 func ConnectVector(client *ble.VectorBLE, device int) error {
 	done := make(chan error, 1)
 	go func() {
@@ -179,9 +206,43 @@ func ConnectVector(client *ble.VectorBLE, device int) error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(5 * time.Second):
-		return errors.New("error: took more than 5 seconds")
+	case <-time.After(bleConnectTimeout):
+		return errors.New("error: took more than 30 seconds")
 	}
+}
+
+func isMissingDBusObjectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dbusErr dbus.Error
+	if errors.As(err, &dbusErr) && dbusErr.Name == "org.freedesktop.DBus.Error.UnknownObject" {
+		return true
+	}
+	message := err.Error()
+	return strings.Contains(message, "org.freedesktop.DBus.Error.UnknownObject") ||
+		(strings.Contains(message, "org.freedesktop.DBus.Properties") &&
+			strings.Contains(message, "doesn't exist"))
+}
+
+func connectWithRescan(id int, connect func(int) error, rescan func() error) error {
+	err := connect(id)
+	if err == nil || !isMissingDBusObjectError(err) {
+		return err
+	}
+	logger.Println("BLE device object disappeared before connect, rescanning and retrying: " + err.Error())
+	if scanErr := rescan(); scanErr != nil {
+		return fmt.Errorf("BLE rescan after missing device failed (%v): %w", err, scanErr)
+	}
+	return connect(id)
+}
+
+func recoverBLE() {
+	logger.Println("BLE failure recovery: resetting client, disconnecting devices and resetting adapter")
+	if err := resetBLE(); err != nil {
+		logger.Println("BLE reset error: " + err.Error())
+	}
+	cleanupBLEAdapter()
 }
 
 func SendPin(pin string, client *ble.VectorBLE) error {
@@ -258,9 +319,9 @@ func BluetoothSetupAPI(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprint(w, "success (ble already initiated, disconnect to reinit)")
 				return
 			}
-			resetBLE()
+			recoverBLE()
 		}
-		if err := initBLE(); err != nil {
+		if err := initBLEWithRecovery(initBLE, recoverBLE); err != nil {
 			fmt.Fprint(w, "error: "+err.Error())
 			return
 		}
@@ -268,6 +329,7 @@ func BluetoothSetupAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api-ble/disconnect":
 		if err := resetBLE(); err != nil {
+			logger.Println("BLE disconnect error: " + err.Error())
 			fmt.Fprint(w, "error: "+err.Error())
 			return
 		}
@@ -276,17 +338,22 @@ func BluetoothSetupAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if bleClient == nil {
-		fmt.Fprint(w, "error: init ble first")
-		return
+		if err := initBLEWithRecovery(initBLE, recoverBLE); err != nil {
+			fmt.Fprint(w, "error: "+err.Error())
+			return
+		}
 	}
 
 	switch r.URL.Path {
 	case "/api-ble/scan":
 		devices, err := ScanForVectors(bleClient)
 		if err != nil {
+			logger.Println("BLE scan error: " + err.Error())
+			recoverBLE()
 			fmt.Fprint(w, "error: "+err.Error())
 			return
 		}
+		logger.Println("BLE scan found devices: " + strconv.Itoa(len(devices)))
 		returnBytes, _ := json.Marshal(devices)
 		w.Write(returnBytes)
 	case "/api-ble/connect":
@@ -295,12 +362,25 @@ func BluetoothSetupAPI(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, "error: "+err.Error())
 			return
 		}
-		if err := ConnectVector(bleClient, id); err != nil {
-			logger.Println("BLE connect error, resetting BLE client: " + err.Error())
-			resetBLE()
+		ensureDiscoveryKeepAlive()
+		logger.Println("BLE connecting to device " + strconv.Itoa(id))
+		err = connectWithRescan(
+			id,
+			func(deviceID int) error { return ConnectVector(bleClient, deviceID) },
+			func() error {
+				_, scanErr := bleClient.Scan()
+				return scanErr
+			},
+		)
+		if err != nil {
+			logger.Println("BLE connect error: " + err.Error())
+			if !isMissingDBusObjectError(err) {
+				recoverBLE()
+			}
 			fmt.Fprint(w, "error: "+err.Error())
 			return
 		}
+		logger.Println("BLE connected to device " + strconv.Itoa(id))
 		fmt.Fprint(w, "success")
 	case "/api-ble/send_pin":
 		err := SendPin(r.FormValue("pin"), bleClient)
@@ -315,7 +395,7 @@ func BluetoothSetupAPI(w http.ResponseWriter, r *http.Request) {
 		logger.Println("Wrong BLE pin was entered (sendpin error = eof), reinitializing BLE client")
 		resetBLE()
 		time.Sleep(time.Second)
-		if err := initBLE(); err != nil {
+		if err := initBLEWithRecovery(initBLE, recoverBLE); err != nil {
 			fmt.Fprint(w, "error reinitializing ble: "+err.Error())
 			return
 		}
