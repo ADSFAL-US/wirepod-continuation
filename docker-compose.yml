@@ -5,18 +5,22 @@ services:
     image: wirepod/chipper:local
     container_name: chipper
     restart: unless-stopped
-    network_mode: host
     privileged: true
     environment:
       CHIPPER_PORT: "8084"
-      CHIPPER_CONTROL_ADDR: "127.0.0.1:8080"
-      CHIPPER_HTTP_ADDR: "127.0.0.1:8085"
+      CHIPPER_CONTROL_ADDR: "0.0.0.0:8080"
+      CHIPPER_HTTP_ADDR: "0.0.0.0:8085"
       CHIPPER_EPOD_DIR: /app/epod
+    ports:
+      - "127.0.0.1:8084:8084"
+      - "127.0.0.1:8085:8085"
     volumes:
       - /run/dbus:/run/dbus
       - ./data/chipper:/data
       - ./data/chipper/certs:/certs
     working_dir: /data
+    networks:
+      - wirepod
 
   vectorpod-core:
     build:
@@ -30,7 +34,7 @@ services:
       WIREPOD_NETWORK: wirepod
       WIREPOD_PLUGIN_PORT: "8000"
       WIREPOD_CORE_URL: http://core:8000
-      WIREPOD_CHIPPER_URL: http://host.docker.internal:8080
+      WIREPOD_CHIPPER_URL: http://chipper:8080
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -41,8 +45,6 @@ services:
       wirepod:
         aliases:
           - core
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     healthcheck:
       test:
         - CMD

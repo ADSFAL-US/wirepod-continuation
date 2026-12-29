@@ -10,8 +10,7 @@ from app.manifests import ManifestError, load_plugin_manifest
 from app.options_resolver import OptionResolver
 from app.plugins import PluginManager
 from app.proxy import PluginProxy
-from conftest import FakeEngine, write_plugin
-from fastapi.testclient import TestClient
+from conftest import BootstrapTestClient, FakeEngine, write_plugin
 
 DYNAMIC_OPTIONS = [
     {
@@ -243,7 +242,7 @@ def test_resolve_endpoint_returns_dynamic_fields(settings: Settings) -> None:
     proxy = PluginProxy(settings, transport=httpx.MockTransport(make_handler()))
     app = create_app(settings=settings, engine=FakeEngine(), manager=manager, proxy=proxy)
 
-    with TestClient(app) as client:
+    with BootstrapTestClient(app) as client:
         response = client.post(
             "/api/plugins/demo/options/resolve",
             json={"values": {"provider": "openai"}},

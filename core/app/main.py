@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
@@ -41,6 +43,15 @@ from .schemas import (
     PortInfo,
     RobotInfo,
 )
+
+
+def configure_logging() -> None:
+    level_name = os.environ.get("WIREPOD_LOG_LEVEL", "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
 
 def _build_plugin_info(manager: PluginManager, name: str) -> PluginInfo:
@@ -90,6 +101,7 @@ def create_app(
     installer: PluginInstaller | None = None,
     chipper_client: ChipperClient | None = None,
 ) -> FastAPI:
+    configure_logging()
     settings = settings or Settings.from_env()
     engine = engine or DockerEngine(network_name=settings.network_name)
     manager = manager or PluginManager(settings, engine)
@@ -101,7 +113,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        await asyncio.to_thread(manager.bootstrap)
+        await asyncio.to_thread(manager.start_background)
         yield
 
     app = FastAPI(title="vectorpod-core", version="0.1.0", lifespan=lifespan)

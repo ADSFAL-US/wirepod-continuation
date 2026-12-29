@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from app.config import Settings
 from app.docker_engine import ContainerInfo
+from fastapi.testclient import TestClient
 
 
 def write_plugin(
@@ -101,6 +102,15 @@ def settings(tmp_path: Path) -> Settings:
 @pytest.fixture
 def engine() -> FakeEngine:
     return FakeEngine()
+
+
+class BootstrapTestClient(TestClient):
+    def __enter__(self):
+        client = super().__enter__()
+        manager = getattr(self.app.state, "manager", None)
+        if manager is not None:
+            assert manager.wait_bootstrap(timeout=5), "plugin bootstrap did not finish"
+        return client
 
 
 @pytest.fixture

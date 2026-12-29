@@ -12,6 +12,8 @@ from .manifests import ManifestError, PluginManifest, load_plugin_manifest
 
 logger = logging.getLogger(__name__)
 
+BOOTSTRAP_PRIORITY = ("wirepod-wui", "wirepod-mdns")
+
 
 class PluginStatus(StrEnum):
     DISCOVERED = "discovered"
@@ -57,9 +59,13 @@ class PluginManager:
         self.settings = settings
         self.engine = engine
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
         self._manifests: dict[str, PluginManifest] = {}
         self._states: dict[str, PluginState] = {}
         self._network_error: str | None = None
+        self._bootstrap_thread: threading.Thread | None = None
+        self._bootstrap_done = threading.Event()
+        self._bootstrap_done.set()
 
     def discover(self) -> None:
         with self._lock:
@@ -130,43 +136,65 @@ class PluginManager:
                 ],
             )
 
+    def prepare(self) -> None:
+        """Fast synchronous preparation: docker network and manifest discovery."""
+        try:
+            self.engine.ensure_network()
+            self._network_error = None
+        except Exception as exc:
+            logger.error("cannot prepare docker network: %s", exc)
+            self._network_error = str(exc)
+        self.discover()
+
     def bootstrap(self) -> None:
-        with self._lock:
+        """Synchronous full bootstrap: prepare and start all plugins."""
+        self.prepare()
+        self._start_all()
+
+    def start_background(self) -> None:
+        """Discover plugins and build/start them in a background thread."""
+        self.prepare()
+        self._bootstrap_done.clear()
+        self._bootstrap_thread = threading.Thread(
+            target=self._bootstrap_worker,
+            name="wirepod-plugin-bootstrap",
+            daemon=True,
+        )
+        self._bootstrap_thread.start()
+
+    def wait_bootstrap(self, timeout: float | None = None) -> bool:
+        return self._bootstrap_done.wait(timeout)
+
+    def _bootstrap_worker(self) -> None:
+        try:
+            self._start_all()
+        finally:
+            self._bootstrap_done.set()
+
+    def _start_all(self) -> None:
+        order = self._topological_order()
+        logger.info("starting plugins in priority order: %s", ", ".join(order) or "none")
+        for name in order:
             try:
-                self.engine.ensure_network()
-                self._network_error = None
+                with self._lifecycle_lock:
+                    self._start(name, rebuild=False, visiting=set())
             except Exception as exc:
-                logger.error("cannot prepare docker network: %s", exc)
-                self._network_error = str(exc)
-            self.discover()
-            for name in self._topological_order():
-                manifest = self._manifests[name]
-                if manifest.dependencies:
-                    report = self.dependency_report(name)
-                    if report.missing_required:
-                        self._set_state_locked(
-                            name,
-                            PluginStatus.ERROR,
-                            f"missing required plugins: {', '.join(report.missing_required)}",
-                        )
-                        continue
-                try:
-                    self._start_locked(name, rebuild=False, visiting=set())
-                except Exception as exc:
-                    logger.error("failed to start plugin %s: %s", name, exc)
+                logger.error("failed to start plugin %s: %s", name, exc)
+        logger.info("plugin bootstrap finished")
 
     def start_plugin(self, name: str, *, rebuild: bool = False) -> None:
-        with self._lock:
+        with self._lifecycle_lock:
             try:
-                self._start_locked(name, rebuild=rebuild, visiting=set())
+                self._start(name, rebuild=rebuild, visiting=set())
             except PluginError as exc:
-                state = self._states.get(name)
+                with self._lock:
+                    state = self._states.get(name)
                 if state is not None and state.status != PluginStatus.ERROR:
                     self._set_state_locked(name, PluginStatus.ERROR, str(exc))
                 raise
 
     def stop_plugin(self, name: str) -> None:
-        with self._lock:
+        with self._lifecycle_lock:
             manifest = self.get_manifest(name)
             if manifest.methods.pinned:
                 raise PinnedPluginError(
@@ -180,7 +208,7 @@ class PluginManager:
             self._set_state_locked(name, PluginStatus.STOPPED)
 
     def restart_plugin(self, name: str) -> None:
-        with self._lock:
+        with self._lifecycle_lock:
             self.get_manifest(name)
             try:
                 self.engine.stop_container(name)
@@ -188,41 +216,46 @@ class PluginManager:
                 self._set_state_locked(name, PluginStatus.ERROR, f"stop failed: {exc}")
                 raise PluginError(f"failed to stop {name}: {exc}") from exc
             try:
-                self._start_locked(name, rebuild=True, visiting=set())
+                self._start(name, rebuild=True, visiting=set())
             except PluginError as exc:
-                state = self._states.get(name)
+                with self._lock:
+                    state = self._states.get(name)
                 if state is not None and state.status != PluginStatus.ERROR:
                     self._set_state_locked(name, PluginStatus.ERROR, str(exc))
                 raise
 
-    def _start_locked(self, name: str, *, rebuild: bool, visiting: set[str]) -> None:
-        manifest = self._require_manifest_locked(name)
-        if name in visiting:
-            raise DependencyError(f"dependency cycle detected involving '{name}'")
-        missing = [dep for dep in manifest.dependencies if dep not in self._manifests]
-        if missing:
-            detail = f"missing required plugins: {', '.join(missing)}"
-            self._set_state_locked(name, PluginStatus.ERROR, detail)
-            raise DependencyError(f"{name}: {detail}")
+    def _start(self, name: str, *, rebuild: bool, visiting: set[str]) -> None:
+        with self._lock:
+            manifest = self._require_manifest_locked(name)
+            missing = [dep for dep in manifest.dependencies if dep not in self._manifests]
+            if name in visiting:
+                raise DependencyError(f"dependency cycle detected involving '{name}'")
+            if missing:
+                detail = f"missing required plugins: {', '.join(missing)}"
+                self._set_state_locked(name, PluginStatus.ERROR, detail)
+                raise DependencyError(f"{name}: {detail}")
 
         visiting.add(name)
         try:
             for dependency in manifest.dependencies:
-                self._start_locked(dependency, rebuild=False, visiting=visiting)
+                self._start(dependency, rebuild=False, visiting=visiting)
         finally:
             visiting.discard(name)
 
         if not rebuild:
             info = self.engine.container_info(name)
             if info.exists and info.running:
+                logger.info("plugin %s is already running", name)
                 self._set_state_locked(name, PluginStatus.RUNNING)
                 return
 
         tag = self._image_tag(name)
         self._set_state_locked(name, PluginStatus.BUILDING)
+        logger.info("building image for plugin %s", name)
         try:
             self.engine.build_image(manifest.directory, tag)
             self._set_state_locked(name, PluginStatus.STARTING)
+            logger.info("starting plugin %s", name)
             ports = {port.container: port.host for port in manifest.methods.ports}
             runtime = manifest.methods.runtime
             core_url = (
@@ -242,6 +275,7 @@ class PluginManager:
             self._set_state_locked(name, PluginStatus.ERROR, str(exc))
             raise PluginError(f"failed to start {name}: {exc}") from exc
         self._set_state_locked(name, PluginStatus.RUNNING)
+        logger.info("plugin %s is running", name)
 
     def _require_manifest_locked(self, name: str) -> PluginManifest:
         manifest = self._manifests.get(name)
@@ -269,14 +303,21 @@ class PluginManager:
             visited.add(name)
             order.append(name)
 
-        for plugin in sorted(self._manifests):
+        for plugin in sorted(self._manifests, key=self._priority_key):
             visit(plugin)
         return order
+
+    @staticmethod
+    def _priority_key(name: str) -> tuple[int, str]:
+        if name in BOOTSTRAP_PRIORITY:
+            return (BOOTSTRAP_PRIORITY.index(name), "")
+        return (len(BOOTSTRAP_PRIORITY), name)
 
     def _set_state_locked(
         self, name: str, status: PluginStatus, detail: str = ""
     ) -> None:
-        self._states[name] = PluginState(status, detail)
+        with self._lock:
+            self._states[name] = PluginState(status, detail)
 
     @staticmethod
     def _image_tag(name: str) -> str:
