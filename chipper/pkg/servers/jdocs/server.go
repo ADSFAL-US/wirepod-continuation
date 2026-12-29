@@ -45,6 +45,7 @@ func (s *JdocServer) WriteDoc(ctx context.Context, req *jdocspb.WriteDocReq) (*j
 		return nil, status.Error(codes.InvalidArgument, "missing doc")
 	}
 	logger.Println("Jdocs: Incoming WriteDoc request, Item to write: " + req.DocName + ", Robot ID: " + thing)
+	vars.RecordRobotContact("jdocs", peerIP(ctx))
 	vars.AddJdoc(thing, req.DocName, vars.AJdoc{
 		DocVersion:     req.Doc.DocVersion,
 		FmtVersion:     req.Doc.FmtVersion,
@@ -68,6 +69,7 @@ func (s *JdocServer) ReadDocs(ctx context.Context, req *jdocspb.ReadDocsReq) (*j
 	logger.Println("Jdocs: Incoming ReadDocs request, Robot ID: " + thing + ", Item(s) to return: ")
 	logger.Println(req.Items)
 	ip := peerIP(ctx)
+	vars.RecordRobotContact("jdocs", ip)
 	if err := vars.RecordBot(esn, ip, ""); err != nil {
 		logger.Println("Error writing bot info: ", err)
 	}

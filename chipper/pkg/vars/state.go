@@ -3,7 +3,14 @@ package vars
 import (
 	"slices"
 	"sync"
+	"time"
 )
+
+type RobotContact struct {
+	LastSeen   string `json:"last_seen"`
+	RemoteAddr string `json:"remote_addr"`
+	Source     string `json:"source"`
+}
 
 var (
 	chatsMu         sync.Mutex
@@ -11,7 +18,26 @@ var (
 
 	rinfoMu       sync.Mutex
 	recurringInfo []RecurringInfoStore
+
+	contactMu        sync.Mutex
+	lastRobotContact RobotContact
 )
+
+func RecordRobotContact(source, remoteAddr string) {
+	contactMu.Lock()
+	lastRobotContact = RobotContact{
+		LastSeen:   time.Now().UTC().Format(time.RFC3339),
+		RemoteAddr: remoteAddr,
+		Source:     source,
+	}
+	contactMu.Unlock()
+}
+
+func GetRobotContact() RobotContact {
+	contactMu.Lock()
+	defer contactMu.Unlock()
+	return lastRobotContact
+}
 
 func GetRememberedChat(esn string) RememberedChat {
 	chatsMu.Lock()

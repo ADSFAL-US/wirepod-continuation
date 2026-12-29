@@ -258,6 +258,7 @@ func ChangeGUIDInIni(esn string) {
 
 func (s *TokenServer) AssociatePrimaryUser(ctx context.Context, req *tokenpb.AssociatePrimaryUserRequest) (*tokenpb.AssociatePrimaryUserResponse, error) {
 	logger.Println("Token: Incoming Associate Primary User request")
+	vars.RecordRobotContact("token", peerIP(ctx))
 	thing, err := thingFromPeer(ctx)
 	if err != nil {
 		return nil, status.Error(codes.Unauthenticated, err.Error())
@@ -310,6 +311,7 @@ func (s *TokenServer) refresh(ctx context.Context, checkSession bool, session st
 
 func (s *TokenServer) AssociateSecondaryClient(ctx context.Context, req *tokenpb.AssociateSecondaryClientRequest) (*tokenpb.AssociateSecondaryClientResponse, error) {
 	logger.Println("Token: Incoming Associate Secondary Client request")
+	vars.RecordRobotContact("token", peerIP(ctx))
 	bundle, err := s.refresh(ctx, true, req.UserSession)
 	if err != nil {
 		return nil, err
@@ -319,6 +321,7 @@ func (s *TokenServer) AssociateSecondaryClient(ctx context.Context, req *tokenpb
 
 func (s *TokenServer) RefreshToken(ctx context.Context, req *tokenpb.RefreshTokenRequest) (*tokenpb.RefreshTokenResponse, error) {
 	logger.Println("Token: Incoming Refresh Token request")
+	vars.RecordRobotContact("token", peerIP(ctx))
 	bundle, err := s.refresh(ctx, false, "")
 	if err != nil {
 		return nil, err

@@ -237,6 +237,15 @@ def create_app(
     def ble_reset_onboarding() -> BleActionResult:
         return ble_text("reset_onboarding")
 
+    @app.get("/api/robots/ble/network-status")
+    def ble_network_status() -> dict[str, Any]:
+        try:
+            return chipper.ble_json("network-status")
+        except ChipperError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+
     @app.get("/api/robots/ble/wifi-scan")
     def ble_wifi_scan() -> dict[str, Any]:
         try:
