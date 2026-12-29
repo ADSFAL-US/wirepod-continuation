@@ -84,6 +84,43 @@ def test_robots_endpoint_reads_registry(settings, engine):
     assert connect.status_code == 501
 
 
+def test_robots_endpoint_reads_chipper_bot_info(settings, engine):
+    bot_dir = settings.data_dir / "chipper" / "jdocs"
+    bot_dir.mkdir(parents=True, exist_ok=True)
+    (bot_dir / "botSdkInfo.json").write_text(
+        json.dumps(
+            {
+                "global_guid": "test-guid",
+                "robots": [
+                    {
+                        "esn": "0c02",
+                        "ip_address": "192.168.1.97",
+                        "guid": "token-guid",
+                        "activated": True,
+                        "name": "Vector",
+                    },
+                    {
+                        "esn": "0c03",
+                        "ip_address": "192.168.1.98",
+                        "guid": "",
+                        "activated": False,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with build_client(settings, engine) as client:
+        listed = client.get("/api/robots")
+
+    assert listed.status_code == 200
+    assert listed.json() == [
+        {"esn": "0c02", "name": "Vector", "ip": "192.168.1.97", "status": "active"},
+        {"esn": "0c03", "name": "", "ip": "192.168.1.98", "status": "inactive"},
+    ]
+
+
 def test_get_unknown_plugin_returns_404(settings, engine):
     with build_client(settings, engine) as client:
         response = client.get("/api/plugins/ghost")

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Body, FastAPI, HTTPException, status
@@ -99,6 +100,53 @@ def _build_plugin_info(manager: PluginManager, name: str) -> PluginInfo:
     )
 
 
+def _load_robot_registry(path: Path) -> list[RobotInfo]:
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, list):
+        return []
+    robots: list[RobotInfo] = []
+    for item in payload:
+        if isinstance(item, dict):
+            try:
+                robots.append(RobotInfo.model_validate(item))
+            except ValueError:
+                continue
+    return robots
+
+
+def _load_chipper_robots(path: Path) -> list[RobotInfo]:
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    entries = payload.get("robots") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return []
+    robots: list[RobotInfo] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        esn = str(item.get("esn") or "").strip()
+        if not esn:
+            continue
+        robots.append(
+            RobotInfo(
+                esn=esn,
+                name=str(item.get("name") or ""),
+                ip=str(item.get("ip_address") or ""),
+                status="active" if item.get("activated") else "inactive",
+            )
+        )
+    return robots
+
+
 def create_app(
     settings: Settings | None = None,
     engine: ContainerEngine | None = None,
@@ -163,22 +211,18 @@ def create_app(
 
     @app.get("/api/robots", response_model=list[RobotInfo])
     def list_robots() -> list[RobotInfo]:
-        path = settings.data_dir / "robots.json"
-        if not path.is_file():
-            return []
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
-        if not isinstance(payload, list):
-            return []
-        robots: list[RobotInfo] = []
-        for item in payload:
-            if isinstance(item, dict):
-                try:
-                    robots.append(RobotInfo.model_validate(item))
-                except ValueError:
-                    continue
+        robots = _load_robot_registry(settings.data_dir / "robots.json")
+        by_esn = {robot.esn: robot for robot in robots}
+        chipper_path = settings.data_dir / "chipper" / "jdocs" / "botSdkInfo.json"
+        for robot in _load_chipper_robots(chipper_path):
+            existing = by_esn.get(robot.esn)
+            if existing is None:
+                robots.append(robot)
+                by_esn[robot.esn] = robot
+                continue
+            existing.name = existing.name or robot.name
+            existing.ip = robot.ip or existing.ip
+            existing.status = robot.status or existing.status
         return robots
 
     @app.post("/api/robots/connect")
