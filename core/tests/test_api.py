@@ -7,8 +7,7 @@ import pytest
 from app.main import create_app
 from app.plugins import PluginManager
 from app.proxy import PluginProxy
-from conftest import write_plugin
-from fastapi.testclient import TestClient
+from conftest import BootstrapTestClient, write_plugin
 
 
 def build_client(settings, engine, handler=None, installer=None):
@@ -18,7 +17,7 @@ def build_client(settings, engine, handler=None, installer=None):
     app = create_app(
         settings=settings, engine=engine, manager=manager, proxy=proxy, installer=installer
     )
-    return TestClient(app)
+    return BootstrapTestClient(app)
 
 
 @pytest.fixture
