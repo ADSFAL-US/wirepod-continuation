@@ -19,6 +19,7 @@ DEFAULT_PLUGIN_LIBRARY_URL = (
     "https://github.com/ADSFAL-US/wirepod-continuation-base-plugins-library.git"
 )
 DEFAULT_PLUGIN_LIBRARY_BRANCH = "main"
+DEFAULT_DOH_URL = "https://1.1.1.1/dns-query,https://8.8.8.8/resolve"
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class Settings:
     core_container_name: str = DEFAULT_CORE_CONTAINER
     plugin_library_url: str = DEFAULT_PLUGIN_LIBRARY_URL
     plugin_library_branch: str = DEFAULT_PLUGIN_LIBRARY_BRANCH
+    doh_url: str = DEFAULT_DOH_URL
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -59,4 +61,5 @@ class Settings:
             plugin_library_branch=os.environ.get(
                 "WIREPOD_PLUGIN_LIBRARY_BRANCH", DEFAULT_PLUGIN_LIBRARY_BRANCH
             ),
+            doh_url=os.environ.get("WIREPOD_DOH_URL", DEFAULT_DOH_URL),
         )
