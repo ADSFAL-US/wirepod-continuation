@@ -7,15 +7,21 @@ import pytest
 from app.main import create_app
 from app.plugins import PluginManager
 from app.proxy import PluginProxy
+from app.schemas import UpdateStatus
 from conftest import BootstrapTestClient, write_plugin
 
 
-def build_client(settings, engine, handler=None, installer=None):
+def build_client(settings, engine, handler=None, installer=None, updater=None):
     manager = PluginManager(settings, engine)
     transport = httpx.MockTransport(handler) if handler is not None else None
     proxy = PluginProxy(settings, transport=transport)
     app = create_app(
-        settings=settings, engine=engine, manager=manager, proxy=proxy, installer=installer
+        settings=settings,
+        engine=engine,
+        manager=manager,
+        proxy=proxy,
+        installer=installer,
+        updater=updater,
     )
     return BootstrapTestClient(app)
 
@@ -237,6 +243,38 @@ def test_updates_overview_and_settings_endpoint(settings, engine):
     assert updated.json()["nightly_release"] is True
     assert after.json()["settings"]["core_auto_update"] is False
     assert after.json()["settings"]["nightly_release"] is True
+
+
+class FakeUpdater:
+    def __init__(self):
+        self.updated = []
+        self.checked = False
+
+    def start_scheduler(self):
+        pass
+
+    def stop_scheduler(self):
+        pass
+
+    def update_plugin(self, name):
+        self.updated.append(name)
+        return UpdateStatus(status="updated", message="ok")
+
+    def check_plugins(self):
+        self.checked = True
+        return {}
+
+
+def test_update_plugin_endpoint_calls_update_not_check(settings, engine):
+    write_plugin(settings.plugins_dir, "demo")
+    updater = FakeUpdater()
+    with build_client(settings, engine, updater=updater) as client:
+        response = client.post("/api/plugins/demo/update")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "updated"
+    assert updater.updated == ["demo"]
+    assert updater.checked is False
 
 
 def test_plugin_readme_and_logo_endpoints(settings, engine):
