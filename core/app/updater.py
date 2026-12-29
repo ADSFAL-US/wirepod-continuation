@@ -17,6 +17,7 @@ from typing import Any, Protocol
 
 from .config import Settings
 from .docker_engine import ContainerEngine
+from .doh import DohResolver
 from .schemas import ConflictInfo, UpdateSettings, UpdatesOverview, UpdateStatus
 from .self_replace import DockerSelfUpdater
 
@@ -72,12 +73,14 @@ class UpdateManager:
         plugin_manager: PluginRestarter,
         engine: ContainerEngine,
         self_updater: SelfUpdater | None = None,
+        doh_resolver: DohResolver | None = None,
         git_binary: str = "git",
     ) -> None:
         self.settings = settings
         self._plugin_manager = plugin_manager
         self._engine = engine
         self._self_updater = self_updater or DockerSelfUpdater(settings.core_container_name)
+        self._doh = doh_resolver or DohResolver(settings.doh_url)
         self._git_binary = git_binary
         self._lock = threading.RLock()
         self._op_lock = threading.RLock()
@@ -241,7 +244,62 @@ class UpdateManager:
 
     # --- git helpers ---------------------------------------------------------
 
+    def _remote_url(self, repo: Path, remote: str) -> str | None:
+        command = [
+            self._git_binary,
+            "-c",
+            "safe.directory=*",
+            "-C",
+            str(repo),
+            "remote",
+            "get-url",
+            remote,
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=5, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        url = result.stdout.strip()
+        return url or None
+
+    def _prepare_doh(self, cwd: Path, args: tuple[str, ...]) -> None:
+        if not args or not self._doh.enabled or args[0] not in ("fetch", "clone"):
+            return
+        urls: list[str] = []
+        if args[0] == "clone":
+            if "--" in args:
+                index = args.index("--")
+                if index + 1 < len(args):
+                    urls.append(args[index + 1])
+            else:
+                for arg in args[1:]:
+                    if "://" in arg or arg.startswith("git@"):
+                        urls.append(arg)
+                        break
+        else:
+            remote: str | None = None
+            for arg in args[1:]:
+                if arg.startswith("-"):
+                    continue
+                remote = arg
+                break
+            if remote is not None:
+                if "://" in remote or remote.startswith("git@"):
+                    urls.append(remote)
+                else:
+                    url = self._remote_url(cwd, remote)
+                    if url:
+                        urls.append(url)
+        for url in urls:
+            try:
+                self._doh.ensure_hosts(url)
+            except Exception as exc:
+                logger.warning("DoH pre-resolution failed for %s: %s", url, exc)
+
     def _git(self, cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        self._prepare_doh(cwd, args)
         command = [self._git_binary, "-c", "safe.directory=*", "-C", str(cwd), *args]
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         try:
