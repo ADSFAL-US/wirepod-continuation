@@ -290,7 +290,10 @@ func bleRobotIP(client *ble.VectorBLE) (string, error) {
 func AuthRobot(client *ble.VectorBLE) (bool, error) {
 	resp, err := client.Auth("2vMhFgktH3Jrbemm2WHkfGN")
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf(
+			"authorization failed (check escape-pod firmware, escapepod.local/mDNS and network connectivity): %w",
+			err,
+		)
 	}
 	return resp.Success, nil
 }
@@ -525,27 +528,37 @@ func BluetoothSetupAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprint(w, status)
 	case "/api-ble/do_auth":
+		var lastErr error
 		for i := 0; i <= 3; i++ {
 			ok, err := AuthRobot(bleClient)
-			if err != nil {
-				fmt.Fprint(w, "error: "+err.Error())
-				return
-			}
-			if ok {
+			if err == nil && ok {
 				time.Sleep(time.Second)
 				fmt.Fprint(w, "success")
 				return
 			}
-			if !vars.Config().Server.EPConfig {
+			if err != nil {
+				lastErr = err
+				logger.Println("BLE authentication error: " + err.Error())
+			} else {
+				lastErr = errors.New("robot rejected authentication")
 				logger.Println("BLE authentication was not successful")
-				fmt.Fprint(w, "error authenticating")
+			}
+			if !vars.Config().Server.EPConfig {
+				fmt.Fprint(w, "error authenticating: "+lastErr.Error())
 				return
 			}
-			logger.Println("BLE authentication was not successful. Posting mDNS and trying again (" + fmt.Sprint(i) + "/3)...")
-			// mDNS is advertised by the wirepod-mdns plugin
-			time.Sleep(time.Second * 2)
+			logger.Println(
+				"BLE authentication was not successful. Waiting for mDNS and trying again (" +
+					fmt.Sprint(i+1) + "/4)...",
+			)
+			// mDNS is advertised by the wirepod-mdns plugin; give the robot time to resolve it.
+			time.Sleep(time.Second * 5)
 		}
 		logger.Println("BLE authentication attempts exhausted")
+		if lastErr != nil {
+			fmt.Fprint(w, "error authenticating: "+lastErr.Error())
+			return
+		}
 		fmt.Fprint(w, "error authenticating")
 	case "/api-ble/dev_ssh_setup":
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
