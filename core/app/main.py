@@ -229,6 +229,14 @@ def create_app(
     def ble_status() -> BleActionResult:
         return ble_text("get_robot_status")
 
+    @app.get("/api/robots/ble/wifi-status", response_model=BleActionResult)
+    def ble_wifi_status() -> BleActionResult:
+        return ble_text("get_wifi_status")
+
+    @app.post("/api/robots/ble/reset-onboarding", response_model=BleActionResult)
+    def ble_reset_onboarding() -> BleActionResult:
+        return ble_text("reset_onboarding")
+
     @app.get("/api/robots/ble/wifi-scan")
     def ble_wifi_scan() -> dict[str, Any]:
         try:

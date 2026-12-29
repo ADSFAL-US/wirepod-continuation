@@ -39,6 +39,10 @@ def make_ble_client(calls: list[tuple[str, dict[str, str]]]) -> TestClient:
             return httpx.Response(200, text="success")
         if path == "/api-ble/get_robot_status":
             return httpx.Response(200, text="ready")
+        if path == "/api-ble/get_wifi_status":
+            return httpx.Response(200, text="1")
+        if path == "/api-ble/reset_onboarding":
+            return httpx.Response(200, text="done")
         if path == "/api-ble/do_auth":
             return httpx.Response(200, text="error authenticating")
         if path == "/api-ble/onboard":
@@ -107,3 +111,18 @@ def test_ble_wifi_flow_and_errors() -> None:
     assert onboard.json() == {"result": "done"}
     expected_wifi = {"ssid": "Home", "password": "secret", "authType": "1"}
     assert ("/api-ble/connect_wifi", expected_wifi) in calls
+
+
+def test_ble_wifi_status_and_reset_onboarding() -> None:
+    calls: list[tuple[str, dict[str, str]]] = []
+    client = make_ble_client(calls)
+
+    wifi_status = client.get("/api/robots/ble/wifi-status")
+    reset_onboarding = client.post("/api/robots/ble/reset-onboarding")
+
+    assert wifi_status.status_code == 200
+    assert wifi_status.json() == {"result": "1"}
+    assert reset_onboarding.status_code == 200
+    assert reset_onboarding.json() == {"result": "done"}
+    assert any(path == "/api-ble/get_wifi_status" for path, _form in calls)
+    assert any(path == "/api-ble/reset_onboarding" for path, _form in calls)
