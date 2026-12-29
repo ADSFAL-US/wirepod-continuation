@@ -12,7 +12,8 @@ services:
       CHIPPER_HTTP_ADDR: "0.0.0.0:8085"
       CHIPPER_EPOD_DIR: /app/epod
     ports:
-      - "127.0.0.1:8084:8084"
+      # Original wire-pod exposes the chipper TLS listener at 8084 for Vector 2.0.1 compatibility.
+      - "8084:8084"
       - "127.0.0.1:8085:8085"
     volumes:
       - /run/dbus:/run/dbus
