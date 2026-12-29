@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+from app.config import Settings
+from app.updater import NightlyScheduler, UpdateManager
+from conftest import FakeEngine
+
+GIT_ENV = {"GIT_TERMINAL_PROMPT": "0"}
+
+
+def git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**__import__("os").environ, **GIT_ENV},
+    )
+    return result.stdout.strip()
+
+
+def init_repo(path: Path, files: dict[str, str], branch: str = "main") -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    for relative, content in files.items():
+        target = path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    git(path, "init", "-q")
+    git(path, "checkout", "-q", "-b", branch)
+    git(path, "config", "user.email", "test@example.com")
+    git(path, "config", "user.name", "Test")
+    git(path, "add", ".")
+    git(path, "commit", "-q", "-m", "init")
+
+
+def make_bare_remote(tmp_path: Path, name: str, files: dict[str, str]) -> Path:
+    seed = tmp_path / f"{name}-seed"
+    init_repo(seed, files)
+    remote = tmp_path / f"{name}.git"
+    git(tmp_path, "clone", "--bare", "-q", str(seed), str(remote))
+    return remote
+
+
+def push_change(tmp_path: Path, remote: Path, files: dict[str, str], branch: str = "main") -> None:
+    clone = tmp_path / f"push-{__import__('uuid').uuid4().hex[:8]}"
+    git(tmp_path, "clone", "-q", str(remote), str(clone))
+    for relative, content in files.items():
+        target = clone / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    git(clone, "add", ".")
+    git(clone, "commit", "-q", "-m", "update")
+    git(clone, "push", "-q", "origin", branch)
+
+
+class FakePluginManager:
+    def __init__(self) -> None:
+        self.restarted: list[str] = []
+        self.reloads = 0
+
+    def restart_plugin(self, name: str) -> None:
+        self.restarted.append(name)
+
+    def reload(self) -> None:
+        self.reloads += 1
+
+
+class FakeSelfUpdater:
+    def __init__(self) -> None:
+        self.replaced: list[str] = []
+
+    def replace(self, image: str) -> None:
+        self.replaced.append(image)
+
+
+def make_update_manager(
+    tmp_path: Path,
+    *,
+    plugins_dir: Path | None = None,
+    data_dir: Path | None = None,
+    repo_dir: Path | None = None,
+    library_url: str = "https://example.invalid/library.git",
+) -> tuple[UpdateManager, FakeEngine, FakePluginManager, FakeSelfUpdater, Settings]:
+    plugins = plugins_dir or (tmp_path / "plugins")
+    data = data_dir or (tmp_path / "data")
+    repo = repo_dir or (tmp_path / "core-repo")
+    settings = Settings(
+        plugins_dir=plugins,
+        data_dir=data,
+        network_name="wirepod-test",
+        plugin_port=8000,
+        core_url="http://core:8000",
+        repo_dir=repo,
+        core_branch="main",
+        core_image="wirepod/vectorpod-core:test",
+        core_container_name="vectorpod-core",
+        plugin_library_url=library_url,
+        plugin_library_branch="main",
+    )
+    engine = FakeEngine()
+    plugin_manager = FakePluginManager()
+    self_updater = FakeSelfUpdater()
+    updater = UpdateManager(
+        settings,
+        plugin_manager=plugin_manager,
+        engine=engine,
+        self_updater=self_updater,
+    )
+    return updater, engine, plugin_manager, self_updater, settings
+
+
+def setup_core_repo(tmp_path: Path, v1: str = "v1\n") -> tuple[Path, Path]:
+    remote = make_bare_remote(
+        tmp_path, "core-remote", {"core/app/main.py": v1, "core/Dockerfile": "FROM scratch\n"}
+    )
+    repo = tmp_path / "core-repo"
+    git(tmp_path, "clone", "-q", str(remote), str(repo))
+    return remote, repo
+
+
+def test_check_core_reports_update_and_update_rebuilds(tmp_path: Path):
+    remote, repo = setup_core_repo(tmp_path)
+    push_change(tmp_path, remote, {"core/app/main.py": "v2\n"})
+    updater, engine, _pm, self_updater, settings = make_update_manager(
+        tmp_path, repo_dir=repo
+    )
+
+    status = updater.check_core()
+
+    assert status.status == "available"
+    assert status.current != status.latest
+
+    updated = updater.update_core()
+
+    assert updated.status == "updated"
+    assert updated.conflict is False
+    assert (repo / "core" / "app" / "main.py").read_text(encoding="utf-8") == "v2\n"
+    assert ("build", "core") in engine.calls
+    assert self_updater.replaced == [settings.core_image]
+    assert updater.check_core().status == "up_to_date"
+
+
+def test_update_core_no_changes_does_nothing(tmp_path: Path):
+    _remote, repo = setup_core_repo(tmp_path)
+    updater, engine, _pm, self_updater, _settings = make_update_manager(
+        tmp_path, repo_dir=repo
+    )
+
+    status = updater.update_core()
+
+    assert status.status == "up_to_date"
+    assert engine.calls == []
+    assert self_updater.replaced == []
+
+
+def test_update_core_conflict_then_reset(tmp_path: Path):
+    remote, repo = setup_core_repo(tmp_path)
+    (repo / "core" / "app" / "main.py").write_text("local edit\n", encoding="utf-8")
+    push_change(tmp_path, remote, {"core/app/main.py": "v2\n"})
+    updater, engine, _pm, self_updater, settings = make_update_manager(
+        tmp_path, repo_dir=repo
+    )
+
+    conflicts = updater.check_core()
+    assert conflicts.status == "available"
+
+    conflicted = updater.update_core()
+    assert conflicted.status == "conflict"
+    assert conflicted.conflict is True
+    assert updater.overview().conflicts[0].target == "core"
+    assert self_updater.replaced == []
+
+    reset = updater.reset_core()
+    assert reset.conflict is False
+    assert reset.status == "updated"
+    assert (repo / "core" / "app" / "main.py").read_text(encoding="utf-8") == "v2\n"
+    assert self_updater.replaced == [settings.core_image]
+    assert updater.overview().conflicts == []
+    assert engine.calls and engine.calls[-1] == ("build", "core")
+
+
+def test_library_plugin_update_and_custom_single_repo_handling(tmp_path: Path):
+    library_files = {
+        "wirepod-demo/Dockerfile": "FROM scratch\n",
+        "wirepod-demo/methods.json": '{"methods": []}',
+        "wirepod-demo/README.md": "old readme\n",
+        "wirepod-other/Dockerfile": "FROM scratch\n",
+        "wirepod-other/methods.json": '{"methods": []}',
+    }
+    remote = make_bare_remote(tmp_path, "library", library_files)
+    plugins_dir = tmp_path / "plugins"
+    plugin_dir = plugins_dir / "wirepod-demo"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (plugin_dir / "methods.json").write_text('{"methods": []}', encoding="utf-8")
+    (plugin_dir / "README.md").write_text("old readme\n", encoding="utf-8")
+    push_change(tmp_path, remote, {"wirepod-demo/README.md": "new readme\n"})
+    updater, _engine, pm, _self_updater, _settings = make_update_manager(
+        tmp_path,
+        plugins_dir=plugins_dir,
+        library_url=remote.as_uri(),
+    )
+
+    checked = updater.check_plugins()
+    assert checked["wirepod-demo"].status == "available"
+    assert "wirepod-other" not in checked
+
+    updated = updater.update_plugin("wirepod-demo")
+    assert updated.status == "updated"
+    assert (plugin_dir / "README.md").read_text(encoding="utf-8") == "new readme\n"
+    assert pm.restarted == ["wirepod-demo"]
+    assert pm.reloads >= 1
+    assert updater.check_plugins()["wirepod-demo"].status == "up_to_date"
+
+
+def test_library_plugin_conflict_and_reset(tmp_path: Path):
+    library_files = {"wirepod-demo/Dockerfile": "FROM scratch\n", "wirepod-demo/app.py": "v1"}
+    remote = make_bare_remote(tmp_path, "library", library_files)
+    plugins_dir = tmp_path / "plugins"
+    plugin_dir = plugins_dir / "wirepod-demo"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (plugin_dir / "app.py").write_text("v1", encoding="utf-8")
+    updater, _engine, pm, _self_updater, _settings = make_update_manager(
+        tmp_path,
+        plugins_dir=plugins_dir,
+        library_url=remote.as_uri(),
+    )
+    assert updater.check_plugins()["wirepod-demo"].status == "up_to_date"
+
+    (plugin_dir / "app.py").write_text("local", encoding="utf-8")
+    push_change(tmp_path, remote, {"wirepod-demo/app.py": "v2"})
+
+    checked = updater.check_plugins()
+    assert checked["wirepod-demo"].status == "conflict"
+    assert updater.overview().conflicts[0].target == "wirepod-demo"
+
+    reset = updater.reset_plugin("wirepod-demo")
+    assert reset.conflict is False
+    assert (plugin_dir / "app.py").read_text(encoding="utf-8") == "v2"
+    assert pm.restarted == ["wirepod-demo"]
+    assert updater.check_plugins()["wirepod-demo"].status == "up_to_date"
+
+
+def test_standalone_plugin_git_update_and_conflict_reset(tmp_path: Path):
+    plugin_files = {"Dockerfile": "FROM scratch\n", "methods.json": '{"methods": []}'}
+    remote = make_bare_remote(tmp_path, "plugin-remote", plugin_files)
+    plugins_dir = tmp_path / "plugins"
+    plugin_dir = plugins_dir / "wirepod-custom"
+    git(tmp_path, "clone", "-q", str(remote), str(plugin_dir))
+    push_change(tmp_path, remote, {"README.md": "new\n"})
+    updater, _engine, pm, _self_updater, _settings = make_update_manager(
+        tmp_path, plugins_dir=plugins_dir
+    )
+
+    checked = updater.check_plugins()
+    assert checked["wirepod-custom"].status == "available"
+
+    updated = updater.update_plugin("wirepod-custom")
+    assert updated.status == "updated"
+    assert (plugin_dir / "README.md").read_text(encoding="utf-8") == "new\n"
+    assert pm.restarted == ["wirepod-custom"]
+
+    (plugin_dir / "Dockerfile").write_text("dirty\n", encoding="utf-8")
+    push_change(tmp_path, remote, {"Dockerfile": "FROM scratch\n# v2\n"})
+    assert updater.check_plugins()["wirepod-custom"].status == "available"
+    conflict = updater.update_plugin("wirepod-custom")
+    assert conflict.status == "conflict"
+    assert conflict.conflict is True
+
+    reset = updater.reset_plugin("wirepod-custom")
+    assert reset.conflict is False
+    assert (plugin_dir / "Dockerfile").read_text(encoding="utf-8") == "FROM scratch\n# v2\n"
+    assert pm.restarted == ["wirepod-custom", "wirepod-custom"]
+    assert updater.check_plugins()["wirepod-custom"].status == "up_to_date"
+
+
+def test_update_settings_persist(tmp_path: Path):
+    updater, *_rest = make_update_manager(tmp_path)
+    assert updater.overview().settings.core_auto_update is True
+    assert updater.overview().settings.plugins_auto_update is True
+
+    saved = updater.update_settings(core_auto_update=False, plugins_auto_update=False)
+    assert saved.core_auto_update is False
+    assert saved.plugins_auto_update is False
+
+    reloaded, *_other = make_update_manager(tmp_path)
+    assert reloaded.overview().settings.core_auto_update is False
+    assert reloaded.overview().settings.plugins_auto_update is False
+
+
+class FixedRandom:
+    def __init__(self, value: float) -> None:
+        self.value = value
+
+    def random(self) -> float:
+        return self.value
+
+
+def test_nightly_scheduler_next_run_is_in_three_to_four_window():
+    early = datetime(2026, 1, 1, 2, 0, 0)
+    run = NightlyScheduler.next_run(early, FixedRandom(0.5))
+    assert run.date() == early.date()
+    assert run.hour == 3
+    assert 0 <= run.minute < 60
+
+    late = datetime(2026, 1, 1, 5, 0, 0)
+    run_late = NightlyScheduler.next_run(late, FixedRandom(0.5))
+    assert run_late.date().day == 2
+    assert 3 <= run_late.hour < 4
+
+    edge_min = NightlyScheduler.next_run(early, FixedRandom(0.0))
+    edge_max = NightlyScheduler.next_run(early, FixedRandom(0.999999))
+    assert edge_min.hour == 3 and edge_min.minute == 0
+    assert edge_max.hour == 3 and edge_max.minute == 59

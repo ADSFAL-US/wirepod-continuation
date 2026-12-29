@@ -6,11 +6,19 @@ from pathlib import Path
 
 DEFAULT_PLUGINS_DIR = Path("/app/plugins")
 DEFAULT_DATA_DIR = Path("/app/data")
+DEFAULT_REPO_DIR = Path("/repo")
 DEFAULT_NETWORK = "wirepod"
 DEFAULT_PLUGIN_PORT = 8000
 DEFAULT_CORE_URL = "http://core:8000"
 DEFAULT_HOST_CORE_URL = "http://127.0.0.1:8000"
 DEFAULT_CHIPPER_URL = "http://127.0.0.1:8080"
+DEFAULT_CORE_BRANCH = "main"
+DEFAULT_CORE_IMAGE = "wirepod/vectorpod-core:local"
+DEFAULT_CORE_CONTAINER = "vectorpod-core"
+DEFAULT_PLUGIN_LIBRARY_URL = (
+    "https://github.com/ADSFAL-US/wirepod-continuation-base-plugins-library.git"
+)
+DEFAULT_PLUGIN_LIBRARY_BRANCH = "main"
 
 
 @dataclass(frozen=True)
@@ -22,6 +30,12 @@ class Settings:
     core_url: str = DEFAULT_CORE_URL
     host_core_url: str = DEFAULT_HOST_CORE_URL
     chipper_url: str = DEFAULT_CHIPPER_URL
+    repo_dir: Path = DEFAULT_REPO_DIR
+    core_branch: str = DEFAULT_CORE_BRANCH
+    core_image: str = DEFAULT_CORE_IMAGE
+    core_container_name: str = DEFAULT_CORE_CONTAINER
+    plugin_library_url: str = DEFAULT_PLUGIN_LIBRARY_URL
+    plugin_library_branch: str = DEFAULT_PLUGIN_LIBRARY_BRANCH
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -33,4 +47,16 @@ class Settings:
             core_url=os.environ.get("WIREPOD_CORE_URL", DEFAULT_CORE_URL),
             host_core_url=os.environ.get("WIREPOD_HOST_CORE_URL", DEFAULT_HOST_CORE_URL),
             chipper_url=os.environ.get("WIREPOD_CHIPPER_URL", DEFAULT_CHIPPER_URL),
+            repo_dir=Path(os.environ.get("WIREPOD_REPO_DIR", str(DEFAULT_REPO_DIR))),
+            core_branch=os.environ.get("WIREPOD_CORE_BRANCH", DEFAULT_CORE_BRANCH),
+            core_image=os.environ.get("WIREPOD_CORE_IMAGE", DEFAULT_CORE_IMAGE),
+            core_container_name=os.environ.get(
+                "WIREPOD_CORE_CONTAINER", DEFAULT_CORE_CONTAINER
+            ),
+            plugin_library_url=os.environ.get(
+                "WIREPOD_PLUGIN_LIBRARY_URL", DEFAULT_PLUGIN_LIBRARY_URL
+            ),
+            plugin_library_branch=os.environ.get(
+                "WIREPOD_PLUGIN_LIBRARY_BRANCH", DEFAULT_PLUGIN_LIBRARY_BRANCH
+            ),
         )
