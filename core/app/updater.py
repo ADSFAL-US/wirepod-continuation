@@ -782,6 +782,7 @@ class UpdateManager:
             plugin_dir = self.settings.plugins_dir / name
             if not plugin_dir.is_dir():
                 raise PluginUpdateNotFound(name)
+            logger.info("updating plugin %s (force=%s)", name, force)
             try:
                 if self._is_git_repo(plugin_dir):
                     return self._update_git_plugin(name, plugin_dir, force=force)
