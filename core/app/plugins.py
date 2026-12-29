@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+from .config import Settings
+from .docker_engine import ContainerEngine
+from .manifests import ManifestError, PluginManifest, load_plugin_manifest
+
+logger = logging.getLogger(__name__)
+
+
+class PluginStatus(StrEnum):
+    DISCOVERED = "discovered"
+    BUILDING = "building"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPED = "stopped"
+    ERROR = "error"
+
+
+@dataclass
+class PluginState:
+    status: PluginStatus = PluginStatus.DISCOVERED
+    detail: str = ""
+
+
+class PluginError(Exception):
+    pass
+
+
+class PluginNotFound(PluginError):
+    pass
+
+
+class DependencyError(PluginError):
+    pass
+
+
+class PinnedPluginError(PluginError):
+    pass
+
+
+@dataclass(frozen=True)
+class DependencyReport:
+    required: list[str]
+    recommends: list[str]
+    missing_required: list[str]
+    missing_recommends: list[str]
+
+
+class PluginManager:
+    def __init__(self, settings: Settings, engine: ContainerEngine) -> None:
+        self.settings = settings
+        self.engine = engine
+        self._lock = threading.RLock()
+        self._manifests: dict[str, PluginManifest] = {}
+        self._states: dict[str, PluginState] = {}
+        self._network_error: str | None = None
+
+    def discover(self) -> None:
+        with self._lock:
+            manifests: dict[str, PluginManifest] = {}
+            states: dict[str, PluginState] = {}
+            plugins_dir: Path = self.settings.plugins_dir
+            plugins_dir.mkdir(parents=True, exist_ok=True)
+            for entry in sorted(plugins_dir.iterdir()):
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                if not any(entry.iterdir()):
+                    logger.warning("skipping empty plugin directory %s", entry.name)
+                    continue
+                try:
+                    manifest = load_plugin_manifest(entry)
+                except ManifestError as exc:
+                    states[entry.name] = PluginState(PluginStatus.ERROR, f"invalid manifest: {exc}")
+                    continue
+                manifests[entry.name] = manifest
+                states[entry.name] = self._states.get(entry.name, PluginState())
+            self._manifests = manifests
+            self._states = states
+
+    def reload(self) -> None:
+        self.discover()
+
+    def plugin_names(self) -> list[str]:
+        with self._lock:
+            return sorted(set(self._manifests) | set(self._states))
+
+    def get_manifest(self, name: str) -> PluginManifest:
+        with self._lock:
+            manifest = self._manifests.get(name)
+            if manifest is None:
+                if name in self._states:
+                    raise PluginError(self._states[name].detail or "invalid plugin manifest")
+                raise PluginNotFound(f"plugin '{name}' not found")
+            return manifest
+
+    def get_manifest_or_none(self, name: str) -> PluginManifest | None:
+        with self._lock:
+            return self._manifests.get(name)
+
+    def state(self, name: str) -> PluginState:
+        with self._lock:
+            state = self._states.get(name)
+            if state is None:
+                raise PluginNotFound(f"plugin '{name}' not found")
+            return PluginState(state.status, state.detail)
+
+    def has_plugin(self, name: str) -> bool:
+        with self._lock:
+            return name in self._manifests or name in self._states
+
+    def dependency_report(self, name: str) -> DependencyReport:
+        with self._lock:
+            manifest = self._manifests.get(name)
+            if manifest is None:
+                return DependencyReport([], [], [], [])
+            return DependencyReport(
+                required=list(manifest.dependencies),
+                recommends=list(manifest.recommends),
+                missing_required=[
+                    dep for dep in manifest.dependencies if dep not in self._manifests
+                ],
+                missing_recommends=[
+                    dep for dep in manifest.recommends if dep not in self._manifests
+                ],
+            )
+
+    def bootstrap(self) -> None:
+        with self._lock:
+            try:
+                self.engine.ensure_network()
+                self._network_error = None
+            except Exception as exc:
+                logger.error("cannot prepare docker network: %s", exc)
+                self._network_error = str(exc)
+            self.discover()
+            for name in self._topological_order():
+                manifest = self._manifests[name]
+                if manifest.dependencies:
+                    report = self.dependency_report(name)
+                    if report.missing_required:
+                        self._set_state_locked(
+                            name,
+                            PluginStatus.ERROR,
+                            f"missing required plugins: {', '.join(report.missing_required)}",
+                        )
+                        continue
+                try:
+                    self._start_locked(name, rebuild=False, visiting=set())
+                except Exception as exc:
+                    logger.error("failed to start plugin %s: %s", name, exc)
+
+    def start_plugin(self, name: str, *, rebuild: bool = False) -> None:
+        with self._lock:
+            try:
+                self._start_locked(name, rebuild=rebuild, visiting=set())
+            except PluginError as exc:
+                state = self._states.get(name)
+                if state is not None and state.status != PluginStatus.ERROR:
+                    self._set_state_locked(name, PluginStatus.ERROR, str(exc))
+                raise
+
+    def stop_plugin(self, name: str) -> None:
+        with self._lock:
+            manifest = self.get_manifest(name)
+            if manifest.methods.pinned:
+                raise PinnedPluginError(
+                    f"plugin '{name}' is pinned and cannot be stopped; use restart instead"
+                )
+            try:
+                self.engine.stop_container(name)
+            except Exception as exc:
+                self._set_state_locked(name, PluginStatus.ERROR, f"stop failed: {exc}")
+                raise PluginError(f"failed to stop {name}: {exc}") from exc
+            self._set_state_locked(name, PluginStatus.STOPPED)
+
+    def restart_plugin(self, name: str) -> None:
+        with self._lock:
+            self.get_manifest(name)
+            try:
+                self.engine.stop_container(name)
+            except Exception as exc:
+                self._set_state_locked(name, PluginStatus.ERROR, f"stop failed: {exc}")
+                raise PluginError(f"failed to stop {name}: {exc}") from exc
+            try:
+                self._start_locked(name, rebuild=True, visiting=set())
+            except PluginError as exc:
+                state = self._states.get(name)
+                if state is not None and state.status != PluginStatus.ERROR:
+                    self._set_state_locked(name, PluginStatus.ERROR, str(exc))
+                raise
+
+    def _start_locked(self, name: str, *, rebuild: bool, visiting: set[str]) -> None:
+        manifest = self._require_manifest_locked(name)
+        if name in visiting:
+            raise DependencyError(f"dependency cycle detected involving '{name}'")
+        missing = [dep for dep in manifest.dependencies if dep not in self._manifests]
+        if missing:
+            detail = f"missing required plugins: {', '.join(missing)}"
+            self._set_state_locked(name, PluginStatus.ERROR, detail)
+            raise DependencyError(f"{name}: {detail}")
+
+        visiting.add(name)
+        try:
+            for dependency in manifest.dependencies:
+                self._start_locked(dependency, rebuild=False, visiting=visiting)
+        finally:
+            visiting.discard(name)
+
+        if not rebuild:
+            info = self.engine.container_info(name)
+            if info.exists and info.running:
+                self._set_state_locked(name, PluginStatus.RUNNING)
+                return
+
+        tag = self._image_tag(name)
+        self._set_state_locked(name, PluginStatus.BUILDING)
+        try:
+            self.engine.build_image(manifest.directory, tag)
+            self._set_state_locked(name, PluginStatus.STARTING)
+            ports = {port.container: port.host for port in manifest.methods.ports}
+            runtime = manifest.methods.runtime
+            core_url = (
+                self.settings.host_core_url
+                if runtime.network_mode == "host"
+                else self.settings.core_url
+            )
+            env = {
+                "WIREPOD_CORE_URL": core_url,
+                "WIREPOD_PLUGIN_NAME": name,
+                "WIREPOD_NETWORK": self.settings.network_name,
+            }
+            self.engine.run_container(
+                name, tag, self.settings.network_name, env, ports, runtime=runtime
+            )
+        except Exception as exc:
+            self._set_state_locked(name, PluginStatus.ERROR, str(exc))
+            raise PluginError(f"failed to start {name}: {exc}") from exc
+        self._set_state_locked(name, PluginStatus.RUNNING)
+
+    def _require_manifest_locked(self, name: str) -> PluginManifest:
+        manifest = self._manifests.get(name)
+        if manifest is None:
+            if name in self._states:
+                raise PluginError(self._states[name].detail or "invalid plugin manifest")
+            raise PluginNotFound(f"plugin '{name}' not found")
+        return manifest
+
+    def _topological_order(self) -> list[str]:
+        order: list[str] = []
+        visited: set[str] = set()
+        visiting: set[str] = set()
+
+        def visit(name: str) -> None:
+            if name in visited or name in visiting:
+                return
+            visiting.add(name)
+            manifest = self._manifests.get(name)
+            if manifest is not None:
+                for dependency in manifest.dependencies:
+                    if dependency in self._manifests:
+                        visit(dependency)
+            visiting.discard(name)
+            visited.add(name)
+            order.append(name)
+
+        for plugin in sorted(self._manifests):
+            visit(plugin)
+        return order
+
+    def _set_state_locked(
+        self, name: str, status: PluginStatus, detail: str = ""
+    ) -> None:
+        self._states[name] = PluginState(status, detail)
+
+    @staticmethod
+    def _image_tag(name: str) -> str:
+        return f"wirepod-plugin-{name}:latest"

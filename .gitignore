@@ -1,0 +1,25 @@
+# runtime data
+/plugins/
+/data/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# node / frontend
+node_modules/
+dist/
+*.local
+
+# env / editor / os
+.env
+.env.*
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
