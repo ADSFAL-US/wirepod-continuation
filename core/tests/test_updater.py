@@ -57,6 +57,21 @@ def push_change(tmp_path: Path, remote: Path, files: dict[str, str], branch: str
     git(clone, "push", "-q", "origin", branch)
 
 
+def push_branch_change(
+    tmp_path: Path, remote: Path, branch: str, files: dict[str, str]
+) -> None:
+    clone = tmp_path / f"push-{__import__('uuid').uuid4().hex[:8]}"
+    git(tmp_path, "clone", "-q", str(remote), str(clone))
+    git(clone, "checkout", "-q", "-B", branch)
+    for relative, content in files.items():
+        target = clone / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    git(clone, "add", ".")
+    git(clone, "commit", "-q", "-m", f"update {branch}")
+    git(clone, "push", "-q", "origin", branch)
+
+
 class FakePluginManager:
     def __init__(self) -> None:
         self.restarted: list[str] = []
@@ -279,18 +294,73 @@ def test_standalone_plugin_git_update_and_conflict_reset(tmp_path: Path):
     assert updater.check_plugins()["wirepod-custom"].status == "up_to_date"
 
 
+def test_nightly_release_switches_core_and_library_channels(tmp_path: Path):
+    core_remote = make_bare_remote(
+        tmp_path,
+        "core-remote",
+        {"core/app/main.py": "main\n", "core/Dockerfile": "FROM scratch\n"},
+    )
+    push_branch_change(tmp_path, core_remote, "nightly", {"core/app/main.py": "nightly\n"})
+    core_repo = tmp_path / "core-repo"
+    git(tmp_path, "clone", "-q", str(core_remote), str(core_repo))
+
+    library_remote = make_bare_remote(
+        tmp_path,
+        "library",
+        {
+            "wirepod-demo/Dockerfile": "FROM scratch\n",
+            "wirepod-demo/app.py": "main",
+        },
+    )
+    push_branch_change(
+        tmp_path, library_remote, "nightly", {"wirepod-demo/app.py": "nightly"}
+    )
+    plugins_dir = tmp_path / "plugins"
+    plugin_dir = plugins_dir / "wirepod-demo"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (plugin_dir / "app.py").write_text("main", encoding="utf-8")
+    updater, _engine, _pm, _self_updater, _settings = make_update_manager(
+        tmp_path,
+        repo_dir=core_repo,
+        plugins_dir=plugins_dir,
+        library_url=library_remote.as_uri(),
+    )
+    assert updater.check_core().status == "up_to_date"
+    assert updater.check_plugins()["wirepod-demo"].status == "up_to_date"
+
+    saved = updater.update_settings(nightly_release=True)
+    assert saved.nightly_release is True
+
+    assert updater.check_core().status == "available"
+    updated_core = updater.update_core()
+    assert updated_core.status == "updated"
+    assert git(core_repo, "rev-parse", "--abbrev-ref", "HEAD") == "nightly"
+    assert (core_repo / "core" / "app" / "main.py").read_text(encoding="utf-8") == "nightly\n"
+
+    assert updater.check_plugins()["wirepod-demo"].status == "available"
+    updated_plugin = updater.update_plugin("wirepod-demo")
+    assert updated_plugin.status == "updated"
+    assert (plugin_dir / "app.py").read_text(encoding="utf-8") == "nightly"
+
+
 def test_update_settings_persist(tmp_path: Path):
     updater, *_rest = make_update_manager(tmp_path)
     assert updater.overview().settings.core_auto_update is True
     assert updater.overview().settings.plugins_auto_update is True
+    assert updater.overview().settings.nightly_release is False
 
-    saved = updater.update_settings(core_auto_update=False, plugins_auto_update=False)
+    saved = updater.update_settings(
+        core_auto_update=False, plugins_auto_update=False, nightly_release=True
+    )
     assert saved.core_auto_update is False
     assert saved.plugins_auto_update is False
+    assert saved.nightly_release is True
 
     reloaded, *_other = make_update_manager(tmp_path)
     assert reloaded.overview().settings.core_auto_update is False
     assert reloaded.overview().settings.plugins_auto_update is False
+    assert reloaded.overview().settings.nightly_release is True
 
 
 class FixedRandom:

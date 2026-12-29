@@ -112,6 +112,7 @@ class UpdateManager:
         settings = {
             "core_auto_update": bool(raw_settings.get("core_auto_update", True)),
             "plugins_auto_update": bool(raw_settings.get("plugins_auto_update", True)),
+            "nightly_release": bool(raw_settings.get("nightly_release", False)),
         }
         core = payload.get("core") if isinstance(payload.get("core"), dict) else {}
         raw_plugins = payload.get("plugins")
@@ -211,14 +212,27 @@ class UpdateManager:
         *,
         core_auto_update: bool | None = None,
         plugins_auto_update: bool | None = None,
+        nightly_release: bool | None = None,
     ) -> UpdateSettings:
         with self._lock:
             if core_auto_update is not None:
                 self._state.settings["core_auto_update"] = bool(core_auto_update)
             if plugins_auto_update is not None:
                 self._state.settings["plugins_auto_update"] = bool(plugins_auto_update)
+            if nightly_release is not None:
+                self._state.settings["nightly_release"] = bool(nightly_release)
             self._save_state()
             return UpdateSettings.model_validate(self._state.settings)
+
+    def _nightly_release(self) -> bool:
+        with self._lock:
+            return bool(self._state.settings.get("nightly_release", False))
+
+    def _target_core_branch(self) -> str:
+        return "nightly" if self._nightly_release() else self.settings.core_branch
+
+    def _target_library_branch(self) -> str:
+        return "nightly" if self._nightly_release() else self.settings.plugin_library_branch
 
     # --- git helpers ---------------------------------------------------------
 
@@ -299,7 +313,7 @@ class UpdateManager:
 
     def _library_cache(self) -> tuple[Path, str]:
         cache = self.settings.data_dir / "update_cache" / "base-plugins"
-        branch = self.settings.plugin_library_branch
+        branch = self._target_library_branch()
         if not self._is_git_repo(cache):
             if cache.exists():
                 shutil.rmtree(cache, ignore_errors=True)
@@ -346,7 +360,8 @@ class UpdateManager:
                             "conflict_detail": "",
                         }
                     )
-                local, remote = self._fetch_branch(repo, self.settings.core_branch)
+                branch = self._target_core_branch()
+                local, remote = self._fetch_branch(repo, branch)
                 dirty = self._dirty(repo)
                 conflict = bool(state.get("conflict"))
                 if local == remote:
@@ -369,7 +384,7 @@ class UpdateManager:
                     values["message"] = state.get("message") or "Конфликт при обновлении ядра"
                     values["conflict_detail"] = state.get("conflict_detail", "")
                 elif status == "available":
-                    values["message"] = "Доступна новая версия ядра"
+                    values["message"] = f"Доступна новая версия ядра ({branch})"
                     values["conflict_detail"] = ""
                 return self._store_core_state(values)
             except GitError as exc:
@@ -383,6 +398,30 @@ class UpdateManager:
                     }
                 )
 
+    def _switch_core_branch(
+        self, repo: Path, branch: str, remote_ref: str, *, force: bool
+    ) -> str | None:
+        if force:
+            result = self._git(
+                repo, "checkout", "--quiet", "-f", "-B", branch, remote_ref, check=False
+            )
+        else:
+            branch_exists = (
+                self._git(
+                    repo, "rev-parse", "--verify", f"refs/heads/{branch}", check=False
+                ).returncode
+                == 0
+            )
+            if branch_exists:
+                result = self._git(repo, "checkout", "--quiet", branch, check=False)
+            else:
+                result = self._git(
+                    repo, "checkout", "--quiet", "-b", branch, remote_ref, check=False
+                )
+        if result.returncode != 0:
+            return result.stderr.strip() or result.stdout.strip() or "не удалось сменить ветку"
+        return None
+
     def update_core(self, *, force: bool = False) -> UpdateStatus:
         with self._op_lock:
             repo = self.settings.repo_dir
@@ -395,8 +434,13 @@ class UpdateManager:
                 )
             try:
                 state = self._core_state()
-                local, remote = self._fetch_branch(repo, self.settings.core_branch)
+                branch = self._target_core_branch()
+                remote_ref = f"refs/remotes/origin/{branch}"
+                local, remote = self._fetch_branch(repo, branch)
                 dirty = self._dirty(repo)
+                current_branch = self._git(
+                    repo, "rev-parse", "--abbrev-ref", "HEAD"
+                ).stdout.strip()
                 if local == remote and not force:
                     if dirty and state.get("conflict"):
                         return self._store_core_state(
@@ -422,19 +466,31 @@ class UpdateManager:
                             "conflict_detail": "",
                         }
                     )
-                if force:
-                    self._git(
-                        repo,
-                        "reset",
-                        "--hard",
-                        f"refs/remotes/origin/{self.settings.core_branch}",
+                if current_branch != branch:
+                    switch_error = self._switch_core_branch(
+                        repo, branch, remote_ref, force=force
                     )
+                    if switch_error is not None:
+                        return self._store_core_state(
+                            {
+                                "status": "conflict",
+                                "current": self._short(local),
+                                "latest": self._short(remote),
+                                "last_checked": self._now(),
+                                "message": f"Конфликт при переключении на ветку {branch}",
+                                "conflict": True,
+                                "conflict_detail": switch_error,
+                            }
+                        )
+                    self._git(repo, "branch", "--set-upstream-to", f"origin/{branch}")
+                if force:
+                    self._git(repo, "reset", "--hard", remote_ref)
                 else:
                     merge = self._git(
                         repo,
                         "merge",
                         "--ff-only",
-                        f"refs/remotes/origin/{self.settings.core_branch}",
+                        remote_ref,
                         check=False,
                     )
                     if merge.returncode != 0:

@@ -303,6 +303,7 @@ def create_app(
         return updater.update_settings(
             core_auto_update=body.core_auto_update,
             plugins_auto_update=body.plugins_auto_update,
+            nightly_release=body.nightly_release,
         )
 
     @app.post("/api/updates/core/check", response_model=UpdateStatus)

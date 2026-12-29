@@ -214,7 +214,11 @@ def test_updates_overview_and_settings_endpoint(settings, engine):
         initial = client.get("/api/updates")
         updated = client.put(
             "/api/updates/settings",
-            json={"core_auto_update": False, "plugins_auto_update": True},
+            json={
+                "core_auto_update": False,
+                "plugins_auto_update": True,
+                "nightly_release": True,
+            },
         )
         after = client.get("/api/updates")
 
@@ -223,13 +227,16 @@ def test_updates_overview_and_settings_endpoint(settings, engine):
     assert payload["settings"] == {
         "core_auto_update": True,
         "plugins_auto_update": True,
+        "nightly_release": False,
     }
     assert payload["core"]["status"] == "idle"
     assert payload["plugins"] == {}
     assert payload["conflicts"] == []
     assert updated.status_code == 200
     assert updated.json()["core_auto_update"] is False
+    assert updated.json()["nightly_release"] is True
     assert after.json()["settings"]["core_auto_update"] is False
+    assert after.json()["settings"]["nightly_release"] is True
 
 
 def test_plugin_readme_and_logo_endpoints(settings, engine):
