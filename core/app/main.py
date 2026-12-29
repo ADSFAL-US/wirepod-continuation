@@ -1,0 +1,362 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from typing import Annotated, Any
+
+from fastapi import Body, FastAPI, HTTPException, status
+
+from .chipper_client import ChipperClient, ChipperError
+from .config import Settings
+from .docker_engine import ContainerEngine, DockerEngine
+from .installer import PluginInstaller, PluginInstallError
+from .manifests import ManifestError
+from .options import OptionsStore
+from .options_resolver import OptionResolver
+from .plugins import (
+    DependencyError,
+    PinnedPluginError,
+    PluginError,
+    PluginManager,
+    PluginNotFound,
+)
+from .proxy import MethodNotFound, PluginProxy, ProxyError
+from .schemas import (
+    ActionRequest,
+    BleActionResult,
+    BleConnectRequest,
+    BleOnboardRequest,
+    BlePinRequest,
+    BleWifiConnectRequest,
+    DependenciesInfo,
+    InstallRequest,
+    MethodCallResponse,
+    MethodInfo,
+    OptionResolution,
+    OptionsResolveResponse,
+    OptionsResponse,
+    OptionsUpdate,
+    PluginInfo,
+    PortInfo,
+    RobotInfo,
+)
+
+
+def _build_plugin_info(manager: PluginManager, name: str) -> PluginInfo:
+    state = manager.state(name)
+    manifest = manager.get_manifest_or_none(name)
+    if manifest is None:
+        return PluginInfo(
+            name=name,
+            status=state.status.value,
+            detail=state.detail,
+            error=state.detail or "invalid manifest",
+        )
+    report = manager.dependency_report(name)
+    return PluginInfo(
+        name=name,
+        status=state.status.value,
+        pinned=manifest.methods.pinned,
+        detail=state.detail,
+        error=state.detail if state.status.value == "error" else None,
+        dependencies=DependenciesInfo(
+            required=report.required,
+            recommends=report.recommends,
+            missing_required=report.missing_required,
+            missing_recommends=report.missing_recommends,
+        ),
+        methods=[
+            MethodInfo(
+                id=method.id,
+                http_method=method.http_method,
+                path=method.path,
+                description=method.description,
+            )
+            for method in manifest.methods.methods
+        ],
+        ports=[
+            PortInfo(container=port.container, host=port.host) for port in manifest.methods.ports
+        ],
+        options=list(manifest.options.options),
+    )
+
+
+def create_app(
+    settings: Settings | None = None,
+    engine: ContainerEngine | None = None,
+    manager: PluginManager | None = None,
+    proxy: PluginProxy | None = None,
+    installer: PluginInstaller | None = None,
+    chipper_client: ChipperClient | None = None,
+) -> FastAPI:
+    settings = settings or Settings.from_env()
+    engine = engine or DockerEngine(network_name=settings.network_name)
+    manager = manager or PluginManager(settings, engine)
+    options_store = OptionsStore(settings.data_dir)
+    proxy = proxy or PluginProxy(settings)
+    resolver = OptionResolver(proxy)
+    installer = installer or PluginInstaller(settings.plugins_dir)
+    chipper = chipper_client or ChipperClient(settings.chipper_url)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await asyncio.to_thread(manager.bootstrap)
+        yield
+
+    app = FastAPI(title="vectorpod-core", version="0.1.0", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.manager = manager
+    app.state.options_store = options_store
+    app.state.proxy = proxy
+    app.state.installer = installer
+
+    def require_plugin(name: str) -> None:
+        if not manager.has_plugin(name):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"plugin '{name}' not found",
+            )
+
+    def require_manifest(name: str):
+        require_plugin(name)
+        manifest = manager.get_manifest_or_none(name)
+        if manifest is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"plugin '{name}' has invalid manifest",
+            )
+        return manifest
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/api/plugins", response_model=list[PluginInfo])
+    def list_plugins() -> list[PluginInfo]:
+        return [_build_plugin_info(manager, name) for name in manager.plugin_names()]
+
+    @app.get("/api/robots", response_model=list[RobotInfo])
+    def list_robots() -> list[RobotInfo]:
+        path = settings.data_dir / "robots.json"
+        if not path.is_file():
+            return []
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        if not isinstance(payload, list):
+            return []
+        robots: list[RobotInfo] = []
+        for item in payload:
+            if isinstance(item, dict):
+                try:
+                    robots.append(RobotInfo.model_validate(item))
+                except ValueError:
+                    continue
+        return robots
+
+    @app.post("/api/robots/connect")
+    def connect_robot() -> dict[str, str]:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="BLE-подключение нового робота через chipper ещё не подключено к ядру",
+        )
+
+    def ble_text(action: str, form: dict[str, Any] | None = None) -> BleActionResult:
+        try:
+            text = chipper.ble(action, form)
+        except ChipperError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+        if text.startswith("error"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=text)
+        return BleActionResult(result=text)
+
+    @app.post("/api/robots/ble/init", response_model=BleActionResult)
+    def ble_init() -> BleActionResult:
+        return ble_text("init")
+
+    @app.post("/api/robots/ble/disconnect", response_model=BleActionResult)
+    def ble_disconnect() -> BleActionResult:
+        return ble_text("disconnect")
+
+    @app.post("/api/robots/ble/scan")
+    def ble_scan() -> dict[str, Any]:
+        try:
+            devices = chipper.ble_json("scan")
+        except ChipperError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+        return {"devices": devices}
+
+    @app.post("/api/robots/ble/connect", response_model=BleActionResult)
+    def ble_connect(body: BleConnectRequest) -> BleActionResult:
+        return ble_text("connect", {"id": body.id})
+
+    @app.post("/api/robots/ble/send-pin", response_model=BleActionResult)
+    def ble_send_pin(body: BlePinRequest) -> BleActionResult:
+        return ble_text("send_pin", {"pin": body.pin})
+
+    @app.get("/api/robots/ble/status", response_model=BleActionResult)
+    def ble_status() -> BleActionResult:
+        return ble_text("get_robot_status")
+
+    @app.get("/api/robots/ble/wifi-scan")
+    def ble_wifi_scan() -> dict[str, Any]:
+        try:
+            networks = chipper.ble_json("scan_wifi")
+        except ChipperError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+        return {"networks": networks}
+
+    @app.post("/api/robots/ble/connect-wifi", response_model=BleActionResult)
+    def ble_connect_wifi(body: BleWifiConnectRequest) -> BleActionResult:
+        return ble_text(
+            "connect_wifi",
+            {"ssid": body.ssid, "password": body.password, "authType": body.auth_type},
+        )
+
+    @app.post("/api/robots/ble/auth", response_model=BleActionResult)
+    def ble_auth() -> BleActionResult:
+        return ble_text("do_auth")
+
+    @app.post("/api/robots/ble/onboard", response_model=BleActionResult)
+    def ble_onboard(body: BleOnboardRequest | None = None) -> BleActionResult:
+        with_anim = body.with_anim if body else False
+        return ble_text("onboard", {"with_anim": "true" if with_anim else "false"})
+
+    @app.get("/api/plugins/{name}", response_model=PluginInfo)
+    def get_plugin(name: str) -> PluginInfo:
+        require_plugin(name)
+        return _build_plugin_info(manager, name)
+
+    @app.get("/api/plugins/{name}/options", response_model=OptionsResponse)
+    def get_options(name: str) -> OptionsResponse:
+        manifest = require_manifest(name)
+        return OptionsResponse(
+            schema=list(manifest.options.options),
+            values=options_store.get(manifest),
+        )
+
+    @app.put("/api/plugins/{name}/options", response_model=OptionsResponse)
+    def update_options(name: str, body: OptionsUpdate) -> OptionsResponse:
+        manifest = require_manifest(name)
+        try:
+            values = options_store.update(manifest, body.values)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            ) from exc
+        except ManifestError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+            ) from exc
+        return OptionsResponse(schema=list(manifest.options.options), values=values)
+
+    @app.post("/api/plugins/{name}/options/resolve", response_model=OptionsResolveResponse)
+    def resolve_options(name: str, body: OptionsUpdate) -> OptionsResolveResponse:
+        manifest = require_manifest(name)
+        known = {field.key for field in manifest.options.options}
+        values = options_store.get(manifest)
+        for key, value in body.values.items():
+            if key in known:
+                values[key] = value
+        resolutions = resolver.resolve(manifest, values)
+        return OptionsResolveResponse(
+            schema=list(manifest.options.options),
+            values=values,
+            fields={
+                key: OptionResolution(
+                    choices=resolution.get("choices"),
+                    visible=resolution.get("visible", True),
+                    error=resolution.get("error"),
+                )
+                for key, resolution in resolutions.items()
+            },
+        )
+
+    @app.post("/api/plugins/{name}/start", response_model=PluginInfo)
+    def start_plugin(name: str, body: ActionRequest | None = None) -> PluginInfo:
+        require_plugin(name)
+        rebuild = body.rebuild if body else False
+        try:
+            manager.start_plugin(name, rebuild=rebuild)
+        except PluginNotFound as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except DependencyError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except PluginError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+            ) from exc
+        return _build_plugin_info(manager, name)
+
+    @app.post("/api/plugins/{name}/stop", response_model=PluginInfo)
+    def stop_plugin(name: str) -> PluginInfo:
+        require_plugin(name)
+        try:
+            manager.stop_plugin(name)
+        except PluginNotFound as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except PinnedPluginError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except PluginError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+            ) from exc
+        return _build_plugin_info(manager, name)
+
+    @app.post("/api/plugins/{name}/restart", response_model=PluginInfo)
+    def restart_plugin(name: str) -> PluginInfo:
+        require_plugin(name)
+        try:
+            manager.restart_plugin(name)
+        except PluginNotFound as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except DependencyError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except PluginError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+            ) from exc
+        return _build_plugin_info(manager, name)
+
+    @app.post(
+        "/api/plugins/{name}/methods/{method_id}", response_model=MethodCallResponse
+    )
+    def call_method(
+        name: str,
+        method_id: str,
+        payload: Annotated[dict[str, Any] | None, Body()] = None,
+    ) -> MethodCallResponse:
+        manifest = require_manifest(name)
+        try:
+            result = proxy.call(manifest, method_id, payload)
+        except MethodNotFound as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ProxyError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        return MethodCallResponse(status_code=result.status_code, body=result.body)
+
+    @app.post("/api/plugins", status_code=status.HTTP_201_CREATED, response_model=PluginInfo)
+    def install_plugin(body: InstallRequest) -> PluginInfo:
+        try:
+            name = installer.install(body.url)
+        except PluginInstallError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        manager.reload()
+        try:
+            manager.start_plugin(name)
+        except PluginError:
+            pass
+        return _build_plugin_info(manager, name)
+
+    return app
+
+
+app = create_app()

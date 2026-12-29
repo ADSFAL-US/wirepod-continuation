@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+from app.manifests import ManifestError, load_plugin_manifest
+
+
+def test_loads_complete_manifest(settings):
+    directory = settings.plugins_dir / "demo"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text(
+        json.dumps(
+            {
+                "methods": [
+                    {"id": "ping", "http_method": "GET", "path": "/ping", "description": "health"}
+                ],
+                "ports": [{"container": 443, "host": 443}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (directory / "dependencies.json").write_text('["base"]', encoding="utf-8")
+    (directory / "recommends.json").write_text('["extra"]', encoding="utf-8")
+    (directory / "options.json").write_text(
+        json.dumps(
+            {
+                "options": [
+                    {
+                        "key": "theme",
+                        "label": "Theme",
+                        "type": "select",
+                        "choices": ["dark", "light"],
+                        "default": "dark",
+                    },
+                    {"key": "retries", "label": "Retries", "type": "number", "default": 3},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = load_plugin_manifest(directory)
+
+    assert manifest.name == "demo"
+    assert [method.id for method in manifest.methods.methods] == ["ping"]
+    assert manifest.methods.ports[0].host == 443
+    assert manifest.dependencies == ["base"]
+    assert manifest.recommends == ["extra"]
+    assert [option.key for option in manifest.options.options] == ["theme", "retries"]
+
+
+def test_optional_files_default_to_empty(settings):
+    directory = settings.plugins_dir / "minimal"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text("{}", encoding="utf-8")
+
+    manifest = load_plugin_manifest(directory)
+
+    assert manifest.methods.methods == []
+    assert manifest.dependencies == []
+    assert manifest.recommends == []
+    assert manifest.options.options == []
+
+
+def test_missing_dockerfile_is_rejected(settings):
+    directory = settings.plugins_dir / "broken"
+    directory.mkdir(parents=True)
+    (directory / "methods.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(ManifestError, match="Dockerfile"):
+        load_plugin_manifest(directory)
+
+
+def test_invalid_json_is_rejected(settings):
+    directory = settings.plugins_dir / "broken"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(ManifestError, match="methods.json"):
+        load_plugin_manifest(directory)
+
+
+def test_duplicate_method_ids_are_rejected(settings):
+    directory = settings.plugins_dir / "broken"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text(
+        json.dumps(
+            {
+                "methods": [
+                    {"id": "ping", "path": "/a"},
+                    {"id": "ping", "path": "/b"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ManifestError, match="unique"):
+        load_plugin_manifest(directory)
+
+
+def test_select_without_choices_is_rejected(settings):
+    directory = settings.plugins_dir / "broken"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text("{}", encoding="utf-8")
+    (directory / "options.json").write_text(
+        json.dumps({"options": [{"key": "mode", "label": "Mode", "type": "select"}]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ManifestError, match="choices"):
+        load_plugin_manifest(directory)
+
+
+def test_dependencies_must_be_array_of_strings(settings):
+    directory = settings.plugins_dir / "broken"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text("{}", encoding="utf-8")
+    (directory / "dependencies.json").write_text('{"plugins": []}', encoding="utf-8")
+
+    with pytest.raises(ManifestError, match="array"):
+        load_plugin_manifest(directory)
+
+
+def test_invalid_directory_name_is_rejected(settings):
+    directory = settings.plugins_dir / "Bad Name"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(ManifestError, match="name"):
+        load_plugin_manifest(directory)

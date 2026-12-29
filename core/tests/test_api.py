@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+from app.main import create_app
+from app.plugins import PluginManager
+from app.proxy import PluginProxy
+from conftest import write_plugin
+from fastapi.testclient import TestClient
+
+
+def build_client(settings, engine, handler=None, installer=None):
+    manager = PluginManager(settings, engine)
+    transport = httpx.MockTransport(handler) if handler is not None else None
+    proxy = PluginProxy(settings, transport=transport)
+    app = create_app(
+        settings=settings, engine=engine, manager=manager, proxy=proxy, installer=installer
+    )
+    return TestClient(app)
+
+
+@pytest.fixture
+def populated(settings):
+    write_plugin(
+        settings.plugins_dir,
+        "demo",
+        methods=[
+            {"id": "ping", "http_method": "GET", "path": "/ping", "description": "Ping"},
+            {"id": "echo", "http_method": "POST", "path": "/echo"},
+        ],
+        ports=[{"container": 443, "host": 443}],
+        recommends=["optional-plugin"],
+        options=[
+            {
+                "key": "theme",
+                "label": "Theme",
+                "type": "select",
+                "choices": ["dark", "light"],
+                "default": "dark",
+            }
+        ],
+    )
+    return settings
+
+
+def test_list_plugins_after_bootstrap(populated, engine):
+    with build_client(populated, engine) as client:
+        response = client.get("/api/plugins")
+
+    assert response.status_code == 200
+    plugins = response.json()
+    assert len(plugins) == 1
+    info = plugins[0]
+    assert info["name"] == "demo"
+    assert info["status"] == "running"
+    assert info["methods"][0]["id"] == "ping"
+    assert info["ports"] == [{"container": 443, "host": 443}]
+    assert info["dependencies"]["missing_recommends"] == ["optional-plugin"]
+    assert info["options"][0]["key"] == "theme"
+
+
+def test_robots_endpoint_reads_registry(settings, engine):
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (settings.data_dir / "robots.json").write_text(
+        json.dumps([{"esn": "0c01", "name": "Vector", "ip": "192.168.1.5", "status": "active"}]),
+        encoding="utf-8",
+    )
+
+    with build_client(settings, engine) as client:
+        listed = client.get("/api/robots")
+        connect = client.post("/api/robots/connect")
+
+    assert listed.status_code == 200
+    assert listed.json() == [
+        {"esn": "0c01", "name": "Vector", "ip": "192.168.1.5", "status": "active"}
+    ]
+    assert connect.status_code == 501
+
+
+def test_get_unknown_plugin_returns_404(settings, engine):
+    with build_client(settings, engine) as client:
+        response = client.get("/api/plugins/ghost")
+
+    assert response.status_code == 404
+
+
+def test_get_and_update_options(populated, engine):
+    with build_client(populated, engine) as client:
+        initial = client.get("/api/plugins/demo/options")
+        updated = client.put("/api/plugins/demo/options", json={"values": {"theme": "light"}})
+        invalid = client.put("/api/plugins/demo/options", json={"values": {"theme": "neon"}})
+
+    assert initial.status_code == 200
+    assert initial.json()["values"] == {"theme": "dark"}
+    assert initial.json()["schema"][0]["key"] == "theme"
+    assert updated.status_code == 200
+    assert updated.json()["values"]["theme"] == "light"
+    assert invalid.status_code == 422
+
+
+def test_start_stop_restart_endpoints(populated, engine):
+    with build_client(populated, engine) as client:
+        stopped = client.post("/api/plugins/demo/stop")
+        started = client.post("/api/plugins/demo/start")
+        restarted = client.post("/api/plugins/demo/restart")
+
+    assert stopped.json()["status"] == "stopped"
+    assert started.json()["status"] == "running"
+    assert restarted.json()["status"] == "running"
+    assert any(call[0] == "build" for call in engine.calls)
+
+
+def test_stop_pinned_plugin_returns_409(settings, engine):
+    directory = write_plugin(settings.plugins_dir, "pinned")
+    (directory / "methods.json").write_text(
+        json.dumps({"methods": [], "pinned": True}), encoding="utf-8"
+    )
+
+    with build_client(settings, engine) as client:
+        listed = client.get("/api/plugins").json()[0]
+        response = client.post("/api/plugins/pinned/stop")
+
+    assert listed["pinned"] is True
+    assert response.status_code == 409
+
+
+def test_start_endpoint_reports_dependency_conflict(settings, engine):
+    write_plugin(settings.plugins_dir, "app", dependencies=["missing"])
+
+    with build_client(settings, engine) as client:
+        response = client.post("/api/plugins/app/start")
+
+    assert response.status_code == 409
+    assert "missing" in response.json()["detail"]
+
+
+def test_call_method_proxies_to_plugin(populated, engine):
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["method"] = request.method
+        seen["url"] = str(request.url)
+        seen["body"] = json.loads(request.content) if request.content else None
+        return httpx.Response(200, json={"pong": True})
+
+    with build_client(populated, engine, handler=handler) as client:
+        get_response = client.post("/api/plugins/demo/methods/ping", json={"q": "1"})
+        post_response = client.post("/api/plugins/demo/methods/echo", json={"text": "hi"})
+
+    assert get_response.status_code == 200
+    assert get_response.json() == {"status_code": 200, "body": {"pong": True}}
+    assert seen["method"] == "POST"
+    assert seen["url"] == "http://demo:8000/echo"
+    assert seen["body"] == {"text": "hi"}
+    assert post_response.status_code == 200
+    assert post_response.json()["status_code"] == 200
+    assert get_response.json()["body"] == {"pong": True}
+
+
+def test_call_method_unknown_method_returns_404(populated, engine):
+    with build_client(populated, engine, handler=lambda request: httpx.Response(200)) as client:
+        response = client.post("/api/plugins/demo/methods/nope")
+
+    assert response.status_code == 404
+
+
+def test_call_method_upstream_failure_returns_502(populated, engine):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    with build_client(populated, engine, handler=handler) as client:
+        response = client.post("/api/plugins/demo/methods/ping")
+
+    assert response.status_code == 502
+
+
+def test_invalid_plugin_listed_with_error(settings, engine):
+    broken = settings.plugins_dir / "broken"
+    broken.mkdir(parents=True)
+    (broken / "methods.json").write_text("{}", encoding="utf-8")
+
+    with build_client(settings, engine) as client:
+        response = client.get("/api/plugins")
+
+    assert response.status_code == 200
+    info = response.json()[0]
+    assert info["name"] == "broken"
+    assert info["status"] == "error"
+    assert "Dockerfile" in info["error"]
+
+
+class FakeInstaller:
+    def __init__(self, settings):
+        self.settings = settings
+
+    def install(self, url: str) -> str:
+        write_plugin(self.settings.plugins_dir, "installed")
+        return "installed"
+
+
+def test_install_plugin_endpoint(settings, engine):
+    with build_client(settings, engine, installer=FakeInstaller(settings)) as client:
+        response = client.post("/api/plugins", json={"url": "https://example.com/installed.git"})
+
+    assert response.status_code == 201
+    info = response.json()
+    assert info["name"] == "installed"
+    assert info["status"] == "running"
