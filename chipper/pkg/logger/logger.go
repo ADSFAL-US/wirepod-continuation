@@ -24,7 +24,7 @@ func GetLogTrayChan() chan string {
 
 func Init() {
 	LogTrayChan = make(chan string)
-	debugLogging = os.Getenv("DEBUG_LOGGING") == "true"
+	debugLogging = os.Getenv("DEBUG_LOGGING") != "false"
 }
 
 func GetLogs() string {
