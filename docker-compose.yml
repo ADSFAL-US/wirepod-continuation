@@ -1,4 +1,23 @@
 services:
+  chipper:
+    build:
+      context: ./chipper
+    image: wirepod/chipper:local
+    container_name: chipper
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    environment:
+      CHIPPER_PORT: "8084"
+      CHIPPER_CONTROL_ADDR: "127.0.0.1:8080"
+      CHIPPER_HTTP_ADDR: "127.0.0.1:8085"
+      CHIPPER_EPOD_DIR: /app/epod
+    volumes:
+      - /run/dbus:/run/dbus
+      - ./data/chipper:/data
+      - ./data/chipper/certs:/certs
+    working_dir: /data
+
   vectorpod-core:
     build:
       context: ./core
