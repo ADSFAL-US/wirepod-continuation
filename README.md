@@ -80,6 +80,8 @@
 | **wirepod-wui**               | Веб-сервер с WUI для настройки компонентов из-под графики                |
 | **wirepod-mdns**              | mDNS, локальные домены и маршрутизация nginx (escapepod.local → chipper, домен панели → WUI) |
 | **wirepod-agent-server**      | Полноценная агентная среда. Поддержка tool calls и MCP, передача запросов внешнему провайдеру |
+| **wirepod-steering-wheel**    | Управление роботами Vector: каталог интентов, отправка по кнопкам в WUI и инструменты для агента |
+| **wirepod-grpc-adapter**      | gRPC-адаптер AppIntent для роботов Vector (обязательная зависимость wirepod-steering-wheel) |
 | **wirepod-openai-provider**   | Работа с OpenAI API для agent-server                                     |
 | **wirepod-lmstudio-provider** | Работа с LM Studio для agent-server                                      |
 | **wirepod-openrouter-provider** | Работа с OpenRouter для agent-server                                   |

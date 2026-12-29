@@ -43,6 +43,7 @@ from .schemas import (
     OptionsUpdate,
     PluginInfo,
     PortInfo,
+    RobotConnectionInfo,
     RobotInfo,
     UpdateSettings,
     UpdateSettingsUpdate,
@@ -147,6 +148,39 @@ def _load_chipper_robots(path: Path) -> list[RobotInfo]:
     return robots
 
 
+def _load_chipper_robot_connections(path: Path) -> dict[str, RobotConnectionInfo]:
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    global_guid = payload.get("global_guid")
+    fallback_guid = global_guid.strip() if isinstance(global_guid, str) else ""
+    entries = payload.get("robots")
+    if not isinstance(entries, list):
+        return {}
+    connections: dict[str, RobotConnectionInfo] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        esn = str(item.get("esn") or "").strip()
+        if not esn:
+            continue
+        raw_guid = item.get("guid")
+        guid = raw_guid.strip() if isinstance(raw_guid, str) else ""
+        if not guid:
+            guid = fallback_guid
+        connections[esn.lower()] = RobotConnectionInfo(
+            esn=esn,
+            ip=str(item.get("ip_address") or "").strip(),
+            guid=guid,
+        )
+    return connections
+
+
 def create_app(
     settings: Settings | None = None,
     engine: ContainerEngine | None = None,
@@ -224,6 +258,28 @@ def create_app(
             existing.ip = robot.ip or existing.ip
             existing.status = robot.status or existing.status
         return robots
+
+    @app.get("/api/robots/{esn}/connection", response_model=RobotConnectionInfo)
+    def robot_connection(esn: str) -> RobotConnectionInfo:
+        chipper_path = settings.data_dir / "chipper" / "jdocs" / "botSdkInfo.json"
+        connections = _load_chipper_robot_connections(chipper_path)
+        info = connections.get(esn.strip().lower())
+        if info is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"robot '{esn}' not found",
+            )
+        if not info.ip:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"robot '{info.esn}' has no known IP address",
+            )
+        if not info.guid:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"robot '{info.esn}' has no SDK token (guid)",
+            )
+        return info
 
     @app.post("/api/robots/connect")
     def connect_robot() -> dict[str, str]:
