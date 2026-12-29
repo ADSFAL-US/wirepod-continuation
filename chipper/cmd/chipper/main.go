@@ -111,9 +111,7 @@ func robotRemoteAddr(r *http.Request) string {
 }
 
 func recordHTTPContact(r *http.Request, source string) {
-	addr := robotRemoteAddr(r)
-	vars.RecordRobotContact(source, addr)
-	logger.Println("Robot HTTP contact (" + source + ") from " + addr + " " + r.URL.Path)
+	vars.RecordRobotContact(source, robotRemoteAddr(r))
 }
 
 func serveHTTP(l net.Listener) error {
