@@ -174,11 +174,21 @@ class MemoryMetrics(BaseModel):
     used_bytes: int = 0
     available_bytes: int = 0
     percent: float = 0.0
+    wirepod_bytes: int = 0
+    other_bytes: int = 0
+    plugin_estimated_bytes: int = 0
     predicted_peak_bytes: int = 0
     predicted_peak_percent: float = 0.0
+    swap_total_bytes: int = 0
+    swap_used_bytes: int = 0
+    swap_free_bytes: int = 0
+    swap_percent: float = 0.0
 
 
 class DiskMetrics(BaseModel):
+    mountpoint: str = ""
+    device: str = ""
+    fstype: str = ""
     total_bytes: int = 0
     used_bytes: int = 0
     free_bytes: int = 0
@@ -189,6 +199,7 @@ class SystemMetrics(BaseModel):
     cpu: CpuMetrics = Field(default_factory=CpuMetrics)
     memory: MemoryMetrics = Field(default_factory=MemoryMetrics)
     disk: DiskMetrics = Field(default_factory=DiskMetrics)
+    disks: list[DiskMetrics] = Field(default_factory=list)
     active_builds: int = 0
     queued_builds: int = 0
     reserved_build_memory_bytes: int = 0

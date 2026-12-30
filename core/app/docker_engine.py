@@ -4,6 +4,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -105,6 +107,8 @@ class ContainerEngine(Protocol):
 
     def container_info(self, name: str) -> ContainerInfo: ...
 
+    def containers_memory_usage(self, names: list[str]) -> dict[str, int]: ...
+
 
 class DockerEngine:
     def __init__(
@@ -121,6 +125,10 @@ class DockerEngine:
             )
         self.use_buildkit = use_buildkit
         self._client: Any | None = None
+        self._stats_lock = threading.Lock()
+        self._stats_cache: dict[str, int] = {}
+        self._stats_cached_at = 0.0
+        self._stats_ttl = 3.0
 
     @property
     def client(self) -> Any:
@@ -302,3 +310,44 @@ class DockerEngine:
         container.reload()
         status = str(container.status)
         return ContainerInfo(exists=True, running=status == "running", status=status)
+
+    @staticmethod
+    def _memory_usage_from_stats(stats: Any) -> int:
+        if not isinstance(stats, dict):
+            return 0
+        memory_stats = stats.get("memory_stats")
+        if not isinstance(memory_stats, dict):
+            return 0
+        usage = max(0, int(memory_stats.get("usage") or 0))
+        detail = memory_stats.get("stats")
+        if isinstance(detail, dict):
+            cache = detail.get("inactive_file")
+            if cache is None:
+                cache = detail.get("cache")
+            if isinstance(cache, int | float) and cache > 0 and usage > cache:
+                usage -= int(cache)
+        return max(0, usage)
+
+    def containers_memory_usage(self, names: list[str]) -> dict[str, int]:
+        unique_names = list(dict.fromkeys(name for name in names if name))
+        if not unique_names:
+            return {}
+        now = time.monotonic()
+        with self._stats_lock:
+            if now - self._stats_cached_at < self._stats_ttl:
+                cached = self._stats_cache
+                if all(name in cached for name in unique_names):
+                    return {name: cached.get(name, 0) for name in unique_names}
+        usage: dict[str, int] = {}
+        for name in unique_names:
+            try:
+                container = self.client.containers.get(name)
+                stats = container.stats(stream=False, one_shot=True)
+            except (NotFound, DockerException):
+                usage[name] = 0
+                continue
+            usage[name] = self._memory_usage_from_stats(stats)
+        with self._stats_lock:
+            self._stats_cache = usage
+            self._stats_cached_at = time.monotonic()
+        return usage

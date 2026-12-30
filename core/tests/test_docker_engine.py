@@ -218,6 +218,53 @@ def test_buildkit_backend_can_be_enabled_by_env(monkeypatch) -> None:
     assert engine.use_buildkit is False
 
 
+class FakeStatsContainer:
+    def __init__(self, stats: dict[str, Any]) -> None:
+        self.stats_payload = stats
+
+    def stats(self, **kwargs: Any) -> dict[str, Any]:
+        assert kwargs == {"stream": False, "one_shot": True}
+        return self.stats_payload
+
+
+class FakeStatsContainers(FakeContainers):
+    def __init__(self, payloads: dict[str, dict[str, Any]]) -> None:
+        super().__init__()
+        self.payloads = payloads
+
+    def get(self, name: str) -> Any:
+        if name not in self.payloads:
+            raise NotFound(name)
+        return FakeStatsContainer(self.payloads[name])
+
+
+def test_containers_memory_usage_reads_one_shot_stats_and_subtracts_cache() -> None:
+    engine = DockerEngine(network_name="wirepod")
+    client = FakeClient()
+    client.containers = FakeStatsContainers(
+        {
+            "vectorpod-core": {
+                "memory_stats": {
+                    "usage": 300 * 1024 * 1024,
+                    "stats": {"inactive_file": 100 * 1024 * 1024},
+                }
+            },
+            "chipper": {"memory_stats": {"usage": 50 * 1024 * 1024}},
+        }
+    )
+    engine._client = client  # noqa: SLF001
+
+    usage = engine.containers_memory_usage(
+        ["vectorpod-core", "chipper", "missing", "vectorpod-core"]
+    )
+
+    assert usage == {
+        "vectorpod-core": 200 * 1024 * 1024,
+        "chipper": 50 * 1024 * 1024,
+        "missing": 0,
+    }
+
+
 def test_host_network_merges_dbus_and_cache_volumes() -> None:
     engine = DockerEngine(network_name="wirepod")
     client = FakeClient()

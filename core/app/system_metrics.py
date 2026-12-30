@@ -1,16 +1,40 @@
 from __future__ import annotations
 
+import os
 import shutil
 import threading
 from pathlib import Path
+from typing import Any
 
 from .schemas import CpuMetrics, DiskMetrics, MemoryMetrics, SystemMetrics
 
 KIB = 1024
 MIB = 1024 * 1024
+PSEUDO_FILESYSTEMS = {
+    "autofs",
+    "bpf",
+    "cgroup",
+    "cgroup2",
+    "configfs",
+    "debugfs",
+    "devpts",
+    "devtmpfs",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "nsfs",
+    "proc",
+    "pstore",
+    "ramfs",
+    "rpc_pipefs",
+    "securityfs",
+    "sysfs",
+    "tmpfs",
+    "tracefs",
+}
 
 
-def parse_meminfo(text: str) -> tuple[int, int]:
+def parse_meminfo_values(text: str) -> dict[str, int]:
     values: dict[str, int] = {}
     for line in text.splitlines():
         if ":" not in line:
@@ -20,18 +44,19 @@ def parse_meminfo(text: str) -> tuple[int, int]:
         if not parts:
             continue
         try:
-            values[key.strip()] = int(parts[0])
+            values[key.strip()] = int(parts[0]) * KIB
         except ValueError:
             continue
-    total = values.get("MemTotal", 0) * KIB
+    return values
+
+
+def parse_meminfo(text: str) -> tuple[int, int]:
+    values = parse_meminfo_values(text)
+    total = values.get("MemTotal", 0)
     if "MemAvailable" in values:
-        available = values["MemAvailable"] * KIB
+        available = values["MemAvailable"]
     else:
-        available = (
-            values.get("MemFree", 0)
-            + values.get("Buffers", 0)
-            + values.get("Cached", 0)
-        ) * KIB
+        available = values.get("MemFree", 0) + values.get("Buffers", 0) + values.get("Cached", 0)
     return max(0, total), max(0, available)
 
 
@@ -51,6 +76,15 @@ def parse_cpu_times(text: str) -> tuple[int, int] | None:
     return None
 
 
+def _unescape_mount(value: str) -> str:
+    return (
+        value.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
 class SystemMonitor:
     def __init__(
         self,
@@ -58,25 +92,36 @@ class SystemMonitor:
         disk_path: Path,
         meminfo_path: Path = Path("/proc/meminfo"),
         stat_path: Path = Path("/proc/stat"),
+        mounts_path: Path = Path("/proc/mounts"),
     ) -> None:
         self._disk_path = disk_path
         self._meminfo_path = meminfo_path
         self._stat_path = stat_path
+        self._mounts_path = mounts_path
         self._lock = threading.Lock()
         self._previous_cpu: tuple[int, int] | None = None
 
-    def _read_memory(self) -> tuple[int, int]:
+    def _read_memory(self) -> dict[str, int]:
         try:
             text = self._meminfo_path.read_text(encoding="utf-8")
         except OSError:
-            return 0, 0
-        return parse_meminfo(text)
+            return {}
+        return parse_meminfo_values(text)
 
     def available_memory_bytes(self) -> int:
-        total, available = self._read_memory()
+        values = self._read_memory()
+        total = values.get("MemTotal", 0)
         if total <= 0:
             return 0
-        return min(total, available)
+        if "MemAvailable" in values:
+            available = values["MemAvailable"]
+        else:
+            available = (
+                values.get("MemFree", 0)
+                + values.get("Buffers", 0)
+                + values.get("Cached", 0)
+            )
+        return min(total, max(0, available))
 
     def cpu_percent(self) -> float:
         try:
@@ -98,22 +143,84 @@ class SystemMonitor:
         busy_delta = max(0, total_delta - idle_delta)
         return round(min(100.0, busy_delta / total_delta * 100.0), 1)
 
-    def _disk_snapshot(self) -> DiskMetrics:
-        path = self._disk_path
-        try:
-            usage = shutil.disk_usage(path)
-        except OSError:
-            return DiskMetrics()
+    @staticmethod
+    def _usage_to_disk(
+        usage: Any,
+        *,
+        mountpoint: str,
+        device: str,
+        fstype: str,
+    ) -> DiskMetrics:
         total = int(usage.total)
         used = int(usage.used)
         free = int(usage.free)
         percent = round(used / total * 100.0, 1) if total > 0 else 0.0
         return DiskMetrics(
+            mountpoint=mountpoint,
+            device=device,
+            fstype=fstype,
             total_bytes=total,
             used_bytes=used,
             free_bytes=free,
             percent=percent,
         )
+
+    def _disk_snapshots(self) -> list[DiskMetrics]:
+        disks: list[DiskMetrics] = []
+        seen_devices: set[int] = set()
+        seen_usage: set[tuple[int, int]] = set()
+        try:
+            mounts_text = self._mounts_path.read_text(encoding="utf-8")
+        except OSError:
+            mounts_text = ""
+        for line in mounts_text.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            device = _unescape_mount(parts[0])
+            mountpoint = _unescape_mount(parts[1])
+            fstype = parts[2]
+            if fstype in PSEUDO_FILESYSTEMS:
+                continue
+            try:
+                stat_result = os.stat(mountpoint)
+                usage = shutil.disk_usage(mountpoint)
+            except OSError:
+                continue
+            if usage.total <= 0:
+                continue
+            st_dev = getattr(stat_result, "st_dev", None)
+            if isinstance(st_dev, int):
+                if st_dev in seen_devices:
+                    continue
+                seen_devices.add(st_dev)
+            else:
+                key = (int(usage.total), int(usage.free))
+                if key in seen_usage:
+                    continue
+                seen_usage.add(key)
+            disks.append(
+                self._usage_to_disk(
+                    usage,
+                    mountpoint=mountpoint,
+                    device=device,
+                    fstype=fstype,
+                )
+            )
+        if disks:
+            return disks
+        try:
+            usage = shutil.disk_usage(self._disk_path)
+        except OSError:
+            return [DiskMetrics()]
+        return [
+            self._usage_to_disk(
+                usage,
+                mountpoint=str(self._disk_path),
+                device="",
+                fstype="",
+            )
+        ]
 
     def snapshot(
         self,
@@ -121,23 +228,51 @@ class SystemMonitor:
         reserved_build_bytes: int = 0,
         active_builds: int = 0,
         queued_builds: int = 0,
+        wirepod_memory_bytes: int = 0,
+        plugin_memory_bytes: int = 0,
+        plugin_estimates: dict[str, int] | None = None,
     ) -> SystemMetrics:
-        total_memory, available = self._read_memory()
+        values = self._read_memory()
+        total_memory = max(0, values.get("MemTotal", 0))
         if total_memory > 0:
-            available = min(total_memory, available)
+            if "MemAvailable" in values:
+                available = values["MemAvailable"]
+            else:
+                available = (
+                    values.get("MemFree", 0)
+                    + values.get("Buffers", 0)
+                    + values.get("Cached", 0)
+                )
+            available = min(total_memory, max(0, available))
             used = max(0, total_memory - available)
             memory_percent = round(used / total_memory * 100.0, 1)
         else:
             available = 0
             used = 0
             memory_percent = 0.0
+        wirepod = min(used, max(0, int(wirepod_memory_bytes)))
+        other = max(0, used - wirepod)
+        plugin_actual = min(wirepod, max(0, int(plugin_memory_bytes)))
+        core_chipper_actual = max(0, wirepod - plugin_actual)
+        estimated_plugins = sum(
+            max(0, int(amount)) for amount in (plugin_estimates or {}).values()
+        )
+        plugin_peak = max(plugin_actual, estimated_plugins)
         reserved = max(0, int(reserved_build_bytes))
         if total_memory > 0:
-            predicted_peak = min(total_memory, used + reserved)
+            predicted_peak = min(
+                total_memory,
+                other + core_chipper_actual + plugin_peak + reserved,
+            )
             predicted_peak_percent = round(predicted_peak / total_memory * 100.0, 1)
         else:
             predicted_peak = 0
             predicted_peak_percent = 0.0
+        swap_total = max(0, values.get("SwapTotal", 0))
+        swap_free = min(swap_total, max(0, values.get("SwapFree", 0)))
+        swap_used = max(0, swap_total - swap_free)
+        swap_percent = round(swap_used / swap_total * 100.0, 1) if swap_total > 0 else 0.0
+        disks = self._disk_snapshots()
         return SystemMetrics(
             cpu=CpuMetrics(percent=self.cpu_percent(), cores=_cpu_cores()),
             memory=MemoryMetrics(
@@ -145,10 +280,18 @@ class SystemMonitor:
                 used_bytes=used,
                 available_bytes=available,
                 percent=memory_percent,
+                wirepod_bytes=wirepod,
+                other_bytes=other,
+                plugin_estimated_bytes=estimated_plugins,
                 predicted_peak_bytes=predicted_peak,
                 predicted_peak_percent=predicted_peak_percent,
+                swap_total_bytes=swap_total,
+                swap_used_bytes=swap_used,
+                swap_free_bytes=swap_free,
+                swap_percent=swap_percent,
             ),
-            disk=self._disk_snapshot(),
+            disk=disks[0] if disks else DiskMetrics(),
+            disks=disks,
             active_builds=max(0, int(active_builds)),
             queued_builds=max(0, int(queued_builds)),
             reserved_build_memory_bytes=reserved,
@@ -156,10 +299,5 @@ class SystemMonitor:
 
 
 def _cpu_cores() -> int:
-    try:
-        import os
-
-        count = os.cpu_count() or 1
-    except Exception:
-        count = 1
+    count = os.cpu_count() or 1
     return max(1, count)

@@ -291,10 +291,43 @@ def create_app(
 
     @app.get("/api/system/metrics", response_model=SystemMetrics)
     def system_metrics() -> SystemMetrics:
+        plugin_names = manager.plugin_names()
+        container_names = [
+            settings.core_container_name,
+            settings.chipper_container_name,
+            *plugin_names,
+        ]
+        usage: dict[str, int] = {}
+        usage_provider = getattr(engine, "containers_memory_usage", None)
+        if callable(usage_provider):
+            try:
+                raw_usage = usage_provider(container_names)
+                if isinstance(raw_usage, dict):
+                    usage = {
+                        str(name): max(0, int(amount))
+                        for name, amount in raw_usage.items()
+                    }
+            except Exception as exc:
+                logger.debug("cannot collect container memory usage: %s", exc)
+        plugin_set = set(plugin_names)
+        plugin_actual = sum(
+            amount for name, amount in usage.items() if name in plugin_set
+        )
+        plugin_estimates: dict[str, int] = {}
+        for name in plugin_names:
+            manifest = manager.get_manifest_or_none(name)
+            if manifest is None or manifest.resources is None:
+                continue
+            estimated = manifest.resources.runtime_memory_bytes()
+            if estimated > 0:
+                plugin_estimates[name] = estimated
         return monitor.snapshot(
             reserved_build_bytes=manager.reserved_build_memory_bytes(),
             active_builds=manager.active_build_count(),
             queued_builds=manager.queued_build_count(),
+            wirepod_memory_bytes=sum(usage.values()),
+            plugin_memory_bytes=plugin_actual,
+            plugin_estimates=plugin_estimates,
         )
 
     @app.get("/api/robots", response_model=list[RobotInfo])
