@@ -8,7 +8,7 @@ from app.main import create_app
 from app.plugins import PluginManager
 from app.proxy import PluginProxy
 from app.schemas import BulkUpdateStatus, UpdateStatus
-from conftest import BootstrapTestClient, write_plugin
+from conftest import BootstrapTestClient, FakeEngine, write_plugin
 
 
 def build_client(
@@ -468,11 +468,21 @@ def test_plugin_info_exposes_resources(settings, engine):
 class FakeMonitor:
     def __init__(self, available_mb: int = 4096) -> None:
         self.available_bytes = available_mb * 1024 * 1024
+        self.last_kwargs: dict = {}
 
     def available_memory_bytes(self) -> int:
         return self.available_bytes
 
-    def snapshot(self, *, reserved_build_bytes=0, active_builds=0, queued_builds=0):
+    def snapshot(
+        self,
+        *,
+        reserved_build_bytes=0,
+        active_builds=0,
+        queued_builds=0,
+        wirepod_memory_bytes=0,
+        plugin_memory_bytes=0,
+        plugin_estimates=None,
+    ):
         from app.schemas import (
             CpuMetrics,
             DiskMetrics,
@@ -480,9 +490,25 @@ class FakeMonitor:
             SystemMetrics,
         )
 
+        self.last_kwargs = {
+            "wirepod_memory_bytes": wirepod_memory_bytes,
+            "plugin_memory_bytes": plugin_memory_bytes,
+            "plugin_estimates": dict(plugin_estimates or {}),
+        }
         total = 8192 * 1024 * 1024
         used = total - self.available_bytes
+        wirepod = min(used, max(0, wirepod_memory_bytes))
+        other = max(0, used - wirepod)
         peak = min(total, used + reserved_build_bytes)
+        disk = DiskMetrics(
+            mountpoint="/",
+            device="/dev/sda1",
+            fstype="ext4",
+            total_bytes=100 * 1024**3,
+            used_bytes=40 * 1024**3,
+            free_bytes=60 * 1024**3,
+            percent=40.0,
+        )
         return SystemMetrics(
             cpu=CpuMetrics(percent=12.5, cores=4),
             memory=MemoryMetrics(
@@ -490,15 +516,13 @@ class FakeMonitor:
                 used_bytes=used,
                 available_bytes=self.available_bytes,
                 percent=round(used / total * 100, 1),
+                wirepod_bytes=wirepod,
+                other_bytes=other,
                 predicted_peak_bytes=peak,
                 predicted_peak_percent=round(peak / total * 100, 1),
             ),
-            disk=DiskMetrics(
-                total_bytes=100 * 1024**3,
-                used_bytes=40 * 1024**3,
-                free_bytes=60 * 1024**3,
-                percent=40.0,
-            ),
+            disk=disk,
+            disks=[disk],
             active_builds=active_builds,
             queued_builds=queued_builds,
             reserved_build_memory_bytes=reserved_build_bytes,
@@ -517,6 +541,45 @@ def test_system_metrics_endpoint_reports_cpu_memory_disk_and_peak(settings, engi
     assert payload["memory"]["predicted_peak_bytes"] >= payload["memory"]["used_bytes"]
     assert payload["disk"]["total_bytes"] == 100 * 1024**3
     assert payload["disk"]["percent"] == 40.0
+
+
+class ContainerMemoryEngine(FakeEngine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen_names: list[str] = []
+
+    def containers_memory_usage(self, names: list[str]) -> dict[str, int]:
+        self.seen_names = list(names)
+        return {
+            "vectorpod-core": 100 * 1024 * 1024,
+            "chipper": 50 * 1024 * 1024,
+            "demo": 200 * 1024 * 1024,
+        }
+
+
+def test_system_metrics_endpoint_collects_container_and_plugin_estimates(
+    settings,
+) -> None:
+    engine = ContainerMemoryEngine()
+    monitor = FakeMonitor(available_mb=4096)
+    write_plugin(
+        settings.plugins_dir,
+        "demo",
+        resources={"runtime": {"memory_mb": 300}},
+    )
+    with build_client(settings, engine, monitor=monitor) as client:
+        response = client.get("/api/system/metrics")
+
+    assert response.status_code == 200
+    memory = response.json()["memory"]
+    assert memory["wirepod_bytes"] == 350 * 1024 * 1024
+    assert memory["other_bytes"] == memory["used_bytes"] - 350 * 1024 * 1024
+    assert monitor.last_kwargs == {
+        "wirepod_memory_bytes": 350 * 1024 * 1024,
+        "plugin_memory_bytes": 200 * 1024 * 1024,
+        "plugin_estimates": {"demo": 300 * 1024 * 1024},
+    }
+    assert set(engine.seen_names) == {"vectorpod-core", "chipper", "demo"}
 
 
 def test_plugin_readme_and_logo_endpoints(settings, engine):
