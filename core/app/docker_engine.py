@@ -26,6 +26,8 @@ class ContainerEngine(Protocol):
 
     def build_image(self, context_dir: Path, tag: str) -> None: ...
 
+    def prune_images(self) -> None: ...
+
     def replace_container(self, name: str, image: str) -> None: ...
 
     def run_container(
@@ -72,6 +74,12 @@ class DockerEngine:
                     raise DockerEngineError(str(chunk["error"]))
         except DockerException as exc:
             raise DockerEngineError(f"build failed for {tag}: {exc}") from exc
+
+    def prune_images(self) -> None:
+        try:
+            self.client.images.prune(filters={"dangling": True})
+        except DockerException as exc:
+            raise DockerEngineError(f"failed to prune dangling images: {exc}") from exc
 
     def replace_container(self, name: str, image: str) -> None:
         try:
