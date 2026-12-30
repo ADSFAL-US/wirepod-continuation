@@ -46,6 +46,7 @@ services:
       WIREPOD_PLUGIN_LIBRARY_URL: https://github.com/ADSFAL-US/wirepod-continuation-base-plugins-library.git
       WIREPOD_PLUGIN_LIBRARY_BRANCH: main
       WIREPOD_DOH_URL: https://1.1.1.1/dns-query,https://8.8.8.8/resolve
+      WIREPOD_DOCKER_BUILDKIT: "1"
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

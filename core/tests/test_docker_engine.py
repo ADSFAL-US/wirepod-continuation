@@ -143,6 +143,81 @@ def test_build_image_with_progress_reports_docker_errors(tmp_path) -> None:
         engine.build_image_with_progress(tmp_path, "demo:latest", lambda _event: None)
 
 
+class FakeBuildxProcess:
+    def __init__(self, lines: list[str], returncode: int = 0) -> None:
+        self.stdout = list(lines)
+        self.returncode = returncode
+        self.killed = False
+
+    def wait(self, timeout: int | None = None) -> int:
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def test_build_image_buildkit_cli_runs_buildx_and_parses_progress(tmp_path, monkeypatch) -> None:
+    from app.build_progress import BuildLogEvent
+
+    captured: dict[str, Any] = {}
+
+    def fake_popen(command: list[str], **kwargs: Any) -> FakeBuildxProcess:
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return FakeBuildxProcess(
+            [
+                "#1 [1/2] FROM docker.io/library/golang:1.27.4\n",
+                "#2 [2/2] RUN go build ./cmd/chipper\n",
+                "#2 DONE 0.1s\n",
+            ]
+        )
+
+    monkeypatch.setattr("app.docker_engine.shutil.which", lambda _name: "docker")
+    monkeypatch.setattr("app.docker_engine.subprocess.Popen", fake_popen)
+    engine = DockerEngine(network_name="wirepod", use_buildkit=True)
+    events: list[BuildLogEvent] = []
+
+    engine.build_image_with_progress(tmp_path, "demo:latest", events.append)
+
+    assert captured["command"] == [
+        "docker",
+        "buildx",
+        "build",
+        "--load",
+        "--progress=plain",
+        "-t",
+        "demo:latest",
+        str(tmp_path),
+    ]
+    assert captured["kwargs"]["env"]["DOCKER_BUILDKIT"] == "1"
+    assert sum(1 for event in events if event.layer_done) >= 1
+
+
+def test_build_image_buildkit_cli_reports_failure(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("app.docker_engine.shutil.which", lambda _name: "docker")
+    monkeypatch.setattr(
+        "app.docker_engine.subprocess.Popen",
+        lambda command, **kwargs: FakeBuildxProcess(
+            ["#1 [1/1] RUN false\n", "ERROR: process did not complete successfully\n"],
+            returncode=1,
+        ),
+    )
+    engine = DockerEngine(network_name="wirepod", use_buildkit=True)
+
+    with pytest.raises(DockerEngineError, match="docker buildx"):
+        engine.build_image_with_progress(tmp_path, "demo:latest", lambda _event: None)
+
+
+def test_buildkit_backend_can_be_enabled_by_env(monkeypatch) -> None:
+    monkeypatch.setenv("WIREPOD_DOCKER_BUILDKIT", "1")
+    engine = DockerEngine(network_name="wirepod")
+    assert engine.use_buildkit is True
+
+    monkeypatch.delenv("WIREPOD_DOCKER_BUILDKIT", raising=False)
+    engine = DockerEngine(network_name="wirepod")
+    assert engine.use_buildkit is False
+
+
 def test_host_network_merges_dbus_and_cache_volumes() -> None:
     engine = DockerEngine(network_name="wirepod")
     client = FakeClient()
