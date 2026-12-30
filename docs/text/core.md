@@ -125,7 +125,7 @@
 
 `docker-compose.yml` поднимает два сервиса:
 
-- `vectorpod-core` — ядро; монтирует `docker.sock`, корень репозитория (`./:/repo` для автообновления), `./plugins` и `./data`, публикует API на `127.0.0.1:8000`, подключён к сети `wirepod` с алиасом `core`;
+- `vectorpod-core` — ядро; монтирует `docker.sock`, корень хоста read-only (`/:/host:ro`, `WIREPOD_HOST_ROOT=/host`) для метрик всех дисковых разделов хоста, корень репозитория (`./:/repo` для автообновления), `./plugins` и `./data`, публикует API на `127.0.0.1:8000`, подключён к сети `wirepod` с алиасом `core`; при самообновлении контейнер пересоздаётся с этим же mount'ом;
 - `chipper` — built-in транспортный компонент протокола робота (TLS + cmux на `:8084`, control/BLE API на `:8080`, plain check на `:8085`); подключён к сети `wirepod` (ядро ходит в BLE API по `http://chipper:8080`), TLS-порт `8084` опубликован наружу для совместимости с Vector 2.0.1 и mDNS SRV `_app-proto._tcp`, `8085` — на `127.0.0.1` для host-network плагина `wirepod-mdns`; имеет доступ к `/run/dbus` (BlueZ) и состояние в `./data/chipper`.
 
 Первый запуск:

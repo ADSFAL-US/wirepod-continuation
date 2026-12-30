@@ -119,16 +119,18 @@ def test_disk_snapshot_lists_all_real_filesystems_without_duplicates(
     )
     devices = {"/": 1, "/app/data": 1, "/app/plugins": 3, "/mnt/media": 2}
 
-    def fake_stat(path: str) -> SimpleNamespace:
-        return SimpleNamespace(st_dev=devices[path])
+    def fake_stat(path: object) -> SimpleNamespace:
+        key = str(path).replace("\\", "/")
+        return SimpleNamespace(st_dev=devices[key])
 
-    def fake_usage(path: str) -> SimpleNamespace:
-        total = 100 * 1024**3 if path != "/mnt/media" else 500 * 1024**3
+    def fake_usage(path: object) -> SimpleNamespace:
+        key = str(path).replace("\\", "/")
+        total = 100 * 1024**3 if key != "/mnt/media" else 500 * 1024**3
         used = total // 2
         return SimpleNamespace(total=total, used=used, free=total - used)
 
-    monkeypatch.setattr("app.system_metrics.os.stat", fake_stat)
-    monkeypatch.setattr("app.system_metrics.shutil.disk_usage", fake_usage)
+    monkeypatch.setattr("app.system_metrics._stat_path", fake_stat)
+    monkeypatch.setattr("app.system_metrics._disk_usage", fake_usage)
     monitor = SystemMonitor(
         disk_path=disk_path,
         meminfo_path=tmp_path / "missing-meminfo",
@@ -152,6 +154,61 @@ def test_disk_snapshot_lists_all_real_filesystems_without_duplicates(
     assert snapshot.disk.used_bytes == 300 * 1024**3
     assert snapshot.disk.free_bytes == 300 * 1024**3
     assert snapshot.disk.percent == 50.0
+
+
+def test_disk_snapshot_reads_host_mounts_when_host_root_is_mounted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    host_root = tmp_path / "host"
+    (host_root / "proc" / "1").mkdir(parents=True)
+    (host_root / "proc" / "1" / "mounts").write_text(
+        "/dev/sda1 / ext4 rw 0 0\n"
+        "/dev/sda1 /var/lib/docker ext4 rw 0 0\n"
+        "/dev/sdb1 /mnt/data ext4 rw 0 0\n"
+        "/dev/sdc1 /etc/hostname ext4 rw 0 0\n",
+        encoding="utf-8",
+    )
+    gib = 1024**3
+
+    def fake_stat(path: object) -> SimpleNamespace:
+        text = str(path)
+        if text.endswith("mnt\\data") or text.endswith("mnt/data"):
+            return SimpleNamespace(st_dev=2)
+        if text.endswith("etc\\hostname") or text.endswith("etc/hostname"):
+            return SimpleNamespace(st_dev=3)
+        return SimpleNamespace(st_dev=1)
+
+    def fake_usage(path: object) -> SimpleNamespace:
+        text = str(path)
+        if text.endswith("mnt\\data") or text.endswith("mnt/data"):
+            return SimpleNamespace(total=50 * gib, used=25 * gib, free=25 * gib)
+        if text.endswith("etc\\hostname") or text.endswith("etc/hostname"):
+            return SimpleNamespace(total=250 * gib, used=100 * gib, free=150 * gib)
+        return SimpleNamespace(total=250 * gib, used=100 * gib, free=150 * gib)
+
+    monkeypatch.setattr("app.system_metrics._stat_path", fake_stat)
+    monkeypatch.setattr("app.system_metrics._is_mount", lambda _path: True)
+    monkeypatch.setattr("app.system_metrics._disk_usage", fake_usage)
+    disk_path = tmp_path / "container-disk"
+    disk_path.mkdir()
+    monitor = SystemMonitor(
+        disk_path=disk_path,
+        meminfo_path=tmp_path / "missing-meminfo",
+        stat_path=tmp_path / "missing-stat",
+        host_root=host_root,
+    )
+
+    snapshot = monitor.snapshot(
+        reserved_build_bytes=0,
+        active_builds=0,
+        queued_builds=0,
+    )
+
+    assert sorted(item.mountpoint for item in snapshot.disks) == ["/", "/mnt/data"]
+    assert snapshot.disk.mountpoint == "all"
+    assert snapshot.disk.total_bytes == 300 * gib
+    assert snapshot.disk.used_bytes == 125 * gib
+    assert snapshot.disk.free_bytes == 175 * gib
 
 
 def test_memory_snapshot_handles_missing_proc(tmp_path: Path) -> None:

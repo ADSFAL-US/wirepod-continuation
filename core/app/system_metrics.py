@@ -76,6 +76,18 @@ def parse_cpu_times(text: str) -> tuple[int, int] | None:
     return None
 
 
+def _stat_path(path: Path) -> os.stat_result:
+    return os.stat(path)
+
+
+def _disk_usage(path: Path) -> Any:
+    return shutil.disk_usage(path)
+
+
+def _is_mount(path: Path) -> bool:
+    return os.path.ismount(path)
+
+
 def _unescape_mount(value: str) -> str:
     return (
         value.replace("\\040", " ")
@@ -93,11 +105,13 @@ class SystemMonitor:
         meminfo_path: Path = Path("/proc/meminfo"),
         stat_path: Path = Path("/proc/stat"),
         mounts_path: Path = Path("/proc/mounts"),
+        host_root: Path | None = None,
     ) -> None:
         self._disk_path = disk_path
         self._meminfo_path = meminfo_path
         self._stat_path = stat_path
         self._mounts_path = mounts_path
+        self._host_root = host_root
         self._lock = threading.Lock()
         self._previous_cpu: tuple[int, int] | None = None
 
@@ -168,11 +182,26 @@ class SystemMonitor:
     def _disk_snapshots(self) -> list[DiskMetrics]:
         disks: list[DiskMetrics] = []
         seen_devices: set[int] = set()
-        seen_usage: set[tuple[int, int]] = set()
-        try:
-            mounts_text = self._mounts_path.read_text(encoding="utf-8")
-        except OSError:
-            mounts_text = ""
+        seen_usage: set[tuple[int, int, int]] = set()
+        host_root = (
+            self._host_root
+            if self._host_root is not None and self._host_root.is_dir()
+            else None
+        )
+        if host_root is not None:
+            mount_candidates = [
+                host_root / "proc" / "1" / "mounts",
+                host_root / "proc" / "mounts",
+            ]
+        else:
+            mount_candidates = [self._mounts_path]
+        mounts_text = ""
+        for mounts_path in mount_candidates:
+            try:
+                mounts_text = mounts_path.read_text(encoding="utf-8")
+                break
+            except OSError:
+                continue
         for line in mounts_text.splitlines():
             parts = line.split()
             if len(parts) < 3:
@@ -182,9 +211,18 @@ class SystemMonitor:
             fstype = parts[2]
             if fstype in PSEUDO_FILESYSTEMS:
                 continue
+            if host_root is not None:
+                if mountpoint == "/":
+                    target = host_root
+                else:
+                    target = host_root / mountpoint.lstrip("/")
+                    if not _is_mount(target):
+                        continue
+            else:
+                target = Path(mountpoint)
             try:
-                stat_result = os.stat(mountpoint)
-                usage = shutil.disk_usage(mountpoint)
+                stat_result = _stat_path(target)
+                usage = _disk_usage(target)
             except OSError:
                 continue
             if usage.total <= 0:
@@ -209,7 +247,7 @@ class SystemMonitor:
         if disks:
             return disks
         try:
-            usage = shutil.disk_usage(self._disk_path)
+            usage = _disk_usage(self._disk_path)
         except OSError:
             return [DiskMetrics()]
         return [
