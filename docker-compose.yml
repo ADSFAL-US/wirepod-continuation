@@ -2,6 +2,7 @@ services:
   chipper:
     build:
       context: ./chipper
+      dockerfile: Dockerfile.buildkit
     image: wirepod/chipper:local
     container_name: chipper
     restart: unless-stopped

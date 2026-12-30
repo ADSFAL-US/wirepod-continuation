@@ -190,10 +190,11 @@ class DockerEngine:
             "build",
             "--load",
             "--progress=plain",
-            "-t",
-            tag,
-            str(context_dir),
         ]
+        buildkit_dockerfile = context_dir / "Dockerfile.buildkit"
+        if buildkit_dockerfile.is_file():
+            command.extend(["-f", buildkit_dockerfile.name])
+        command.extend(["-t", tag, str(context_dir)])
         env = {**os.environ, "DOCKER_BUILDKIT": "1"}
         parser = _BuildLogParser()
         output_tail: deque[str] = deque(maxlen=20)
