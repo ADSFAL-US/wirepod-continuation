@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,16 +17,23 @@ from .build_progress import BuildLogEvent
 from .self_replace import replace_container
 
 _STEP_RE = re.compile(r"^Step\s+(\d+)/(\d+)")
+_BUILDKIT_STEP_RE = re.compile(r"^#\d+\s+\[\d+/\d+\]")
 _DOWNLOAD_RE = re.compile(
     r"Downloading\s+.*?(\d+(?:\.\d+)?)\s*(kB|MB|GB)\s*/\s*(\d+(?:\.\d+)?)\s*(kB|MB|GB)",
     re.IGNORECASE,
 )
+_BUILDKIT_DOWNLOAD_RE = re.compile(
+    r"^#\d+\s+.*?(\d+(?:\.\d+)?)\s*(kB|MB|GB)\s*/\s*(\d+(?:\.\d+)?)\s*(kB|MB|GB)",
+    re.IGNORECASE,
+)
 _UNIT_BYTES = {"kb": 1024, "mb": 1024 * 1024, "gb": 1024 * 1024 * 1024}
+_TRUTHY = {"1", "true", "yes", "on"}
 
 
 class _BuildLogParser:
     def __init__(self) -> None:
         self._step_started = False
+        self._buildkit_step_started = False
         self._last_download = 0
 
     def feed(self, line: str) -> list[BuildLogEvent]:
@@ -31,7 +42,11 @@ class _BuildLogParser:
             if self._step_started:
                 events.append(BuildLogEvent(layer_done=True))
             self._step_started = True
-        match = _DOWNLOAD_RE.search(line)
+        elif _BUILDKIT_STEP_RE.match(line):
+            if self._buildkit_step_started:
+                events.append(BuildLogEvent(layer_done=True))
+            self._buildkit_step_started = True
+        match = _DOWNLOAD_RE.search(line) or _BUILDKIT_DOWNLOAD_RE.search(line)
         if match:
             current = float(match.group(1)) * _UNIT_BYTES[match.group(2).lower()]
             if current > self._last_download:
@@ -40,9 +55,10 @@ class _BuildLogParser:
         return events
 
     def finish(self) -> list[BuildLogEvent]:
-        if not self._step_started:
+        if not self._step_started and not self._buildkit_step_started:
             return []
         self._step_started = False
+        self._buildkit_step_started = False
         return [BuildLogEvent(layer_done=True)]
 
 
@@ -91,8 +107,19 @@ class ContainerEngine(Protocol):
 
 
 class DockerEngine:
-    def __init__(self, network_name: str = "wirepod") -> None:
+    def __init__(
+        self,
+        network_name: str = "wirepod",
+        *,
+        use_buildkit: bool | None = None,
+    ) -> None:
         self._network_name = network_name
+        if use_buildkit is None:
+            use_buildkit = (
+                os.environ.get("WIREPOD_DOCKER_BUILDKIT", "").strip().lower()
+                in _TRUTHY
+            )
+        self.use_buildkit = use_buildkit
         self._client: Any | None = None
 
     @property
@@ -118,6 +145,9 @@ class DockerEngine:
         tag: str,
         on_progress: Callable[[BuildLogEvent], None] | None = None,
     ) -> None:
+        if self.use_buildkit:
+            self._build_image_buildkit_cli(context_dir, tag, on_progress)
+            return
         parser = _BuildLogParser()
         try:
             _, logs = self.client.images.build(path=str(context_dir), tag=tag, rm=True)
@@ -138,6 +168,61 @@ class DockerEngine:
                     on_progress(event)
         except DockerException as exc:
             raise DockerEngineError(f"build failed for {tag}: {exc}") from exc
+
+    def _build_image_buildkit_cli(
+        self,
+        context_dir: Path,
+        tag: str,
+        on_progress: Callable[[BuildLogEvent], None] | None = None,
+    ) -> None:
+        docker_bin = shutil.which("docker") or "docker"
+        command = [
+            docker_bin,
+            "buildx",
+            "build",
+            "--load",
+            "--progress=plain",
+            "-t",
+            tag,
+            str(context_dir),
+        ]
+        env = {**os.environ, "DOCKER_BUILDKIT": "1"}
+        parser = _BuildLogParser()
+        output_tail: deque[str] = deque(maxlen=20)
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+            )
+        except OSError as exc:
+            raise DockerEngineError(
+                f"build failed for {tag}: cannot run docker buildx: {exc}"
+            ) from exc
+        try:
+            if process.stdout is not None:
+                for raw_line in process.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if line:
+                        output_tail.append(line)
+                    for event in parser.feed(line):
+                        if on_progress is not None:
+                            on_progress(event)
+            returncode = process.wait()
+        except Exception:
+            process.kill()
+            raise
+        if returncode != 0:
+            tail = "\n".join(list(output_tail)[-10:]) or f"exit code {returncode}"
+            raise DockerEngineError(f"build failed for {tag}: docker buildx: {tail}")
+        for event in parser.finish():
+            if on_progress is not None:
+                on_progress(event)
 
     def prune_images(self) -> None:
         try:

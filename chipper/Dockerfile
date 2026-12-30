@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1
+
 FROM golang:1.27.4-bookworm AS build
 
 RUN apt-get update \
@@ -7,11 +9,13 @@ RUN apt-get update \
 WORKDIR /src
 
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 go build -ldflags "-s -w" -o /out/chipper ./cmd/chipper \
-    && rm -rf /root/.cache/go-build
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -ldflags "-s -w" -o /out/chipper ./cmd/chipper
 
 FROM alpine:3.20
 
