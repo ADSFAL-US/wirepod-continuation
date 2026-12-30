@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Body, FastAPI, HTTPException, status
@@ -34,6 +35,7 @@ from .schemas import (
     BleWifiConnectRequest,
     DependenciesInfo,
     InstallRequest,
+    LibraryPluginInfo,
     MethodCallResponse,
     MethodInfo,
     OptionResolution,
@@ -42,13 +44,19 @@ from .schemas import (
     OptionsUpdate,
     PluginInfo,
     PortInfo,
+    RobotConnectionInfo,
     RobotInfo,
     UpdateSettings,
     UpdateSettingsUpdate,
     UpdatesOverview,
     UpdateStatus,
 )
-from .updater import PluginUpdateNotFound, UpdateManager
+from .updater import (
+    GitError,
+    LibraryPluginNotFound,
+    PluginUpdateNotFound,
+    UpdateManager,
+)
 
 
 def configure_logging() -> None:
@@ -97,6 +105,86 @@ def _build_plugin_info(manager: PluginManager, name: str) -> PluginInfo:
         ],
         options=list(manifest.options.options),
     )
+
+
+def _load_robot_registry(path: Path) -> list[RobotInfo]:
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, list):
+        return []
+    robots: list[RobotInfo] = []
+    for item in payload:
+        if isinstance(item, dict):
+            try:
+                robots.append(RobotInfo.model_validate(item))
+            except ValueError:
+                continue
+    return robots
+
+
+def _load_chipper_robots(path: Path) -> list[RobotInfo]:
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    entries = payload.get("robots") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return []
+    robots: list[RobotInfo] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        esn = str(item.get("esn") or "").strip()
+        if not esn:
+            continue
+        robots.append(
+            RobotInfo(
+                esn=esn,
+                name=str(item.get("name") or ""),
+                ip=str(item.get("ip_address") or ""),
+                status="active" if item.get("activated") else "inactive",
+            )
+        )
+    return robots
+
+
+def _load_chipper_robot_connections(path: Path) -> dict[str, RobotConnectionInfo]:
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    global_guid = payload.get("global_guid")
+    fallback_guid = global_guid.strip() if isinstance(global_guid, str) else ""
+    entries = payload.get("robots")
+    if not isinstance(entries, list):
+        return {}
+    connections: dict[str, RobotConnectionInfo] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        esn = str(item.get("esn") or "").strip()
+        if not esn:
+            continue
+        raw_guid = item.get("guid")
+        guid = raw_guid.strip() if isinstance(raw_guid, str) else ""
+        if not guid:
+            guid = fallback_guid
+        connections[esn.lower()] = RobotConnectionInfo(
+            esn=esn,
+            ip=str(item.get("ip_address") or "").strip(),
+            guid=guid,
+        )
+    return connections
 
 
 def create_app(
@@ -163,23 +251,41 @@ def create_app(
 
     @app.get("/api/robots", response_model=list[RobotInfo])
     def list_robots() -> list[RobotInfo]:
-        path = settings.data_dir / "robots.json"
-        if not path.is_file():
-            return []
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
-        if not isinstance(payload, list):
-            return []
-        robots: list[RobotInfo] = []
-        for item in payload:
-            if isinstance(item, dict):
-                try:
-                    robots.append(RobotInfo.model_validate(item))
-                except ValueError:
-                    continue
+        robots = _load_robot_registry(settings.data_dir / "robots.json")
+        by_esn = {robot.esn: robot for robot in robots}
+        chipper_path = settings.data_dir / "chipper" / "jdocs" / "botSdkInfo.json"
+        for robot in _load_chipper_robots(chipper_path):
+            existing = by_esn.get(robot.esn)
+            if existing is None:
+                robots.append(robot)
+                by_esn[robot.esn] = robot
+                continue
+            existing.name = existing.name or robot.name
+            existing.ip = robot.ip or existing.ip
+            existing.status = robot.status or existing.status
         return robots
+
+    @app.get("/api/robots/{esn}/connection", response_model=RobotConnectionInfo)
+    def robot_connection(esn: str) -> RobotConnectionInfo:
+        chipper_path = settings.data_dir / "chipper" / "jdocs" / "botSdkInfo.json"
+        connections = _load_chipper_robot_connections(chipper_path)
+        info = connections.get(esn.strip().lower())
+        if info is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"robot '{esn}' not found",
+            )
+        if not info.ip:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"robot '{info.esn}' has no known IP address",
+            )
+        if not info.guid:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"robot '{info.esn}' has no SDK token (guid)",
+            )
+        return info
 
     @app.post("/api/robots/connect")
     def connect_robot() -> dict[str, str]:
@@ -228,6 +334,23 @@ def create_app(
     @app.get("/api/robots/ble/status", response_model=BleActionResult)
     def ble_status() -> BleActionResult:
         return ble_text("get_robot_status")
+
+    @app.get("/api/robots/ble/wifi-status", response_model=BleActionResult)
+    def ble_wifi_status() -> BleActionResult:
+        return ble_text("get_wifi_status")
+
+    @app.post("/api/robots/ble/reset-onboarding", response_model=BleActionResult)
+    def ble_reset_onboarding() -> BleActionResult:
+        return ble_text("reset_onboarding")
+
+    @app.get("/api/robots/ble/network-status")
+    def ble_network_status() -> dict[str, Any]:
+        try:
+            return chipper.ble_json("network-status")
+        except ChipperError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
 
     @app.get("/api/robots/ble/wifi-scan")
     def ble_wifi_scan() -> dict[str, Any]:
@@ -292,6 +415,62 @@ def create_app(
         logo = directory / "logo.png"
         if not logo.is_file():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="logo not found")
+        return FileResponse(logo, media_type="image/png")
+
+    @app.get("/api/library", response_model=list[LibraryPluginInfo])
+    def list_library() -> list[LibraryPluginInfo]:
+        try:
+            return updater.list_library_plugins()
+        except GitError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Не удалось получить библиотеку плагинов: {exc}",
+            ) from exc
+
+    @app.post("/api/library/{name}/install", response_model=PluginInfo)
+    def install_library_plugin(name: str) -> PluginInfo:
+        target = settings.plugins_dir / name
+        if manager.has_plugin(name) or target.exists():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"plugin '{name}' is already installed",
+            )
+        try:
+            source, commit, digest = updater.library_source(name)
+        except LibraryPluginNotFound as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"plugin '{name}' not found in base library",
+            ) from exc
+        except GitError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Не удалось получить библиотеку плагинов: {exc}",
+            ) from exc
+        try:
+            installer.install_directory(source, name)
+        except PluginInstallError as exc:
+            code = (
+                status.HTTP_409_CONFLICT
+                if "already installed" in str(exc)
+                else status.HTTP_400_BAD_REQUEST
+            )
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        updater.record_library_install(name, digest, commit)
+        manager.reload()
+        try:
+            manager.start_plugin(name)
+        except PluginError:
+            pass
+        return _build_plugin_info(manager, name)
+
+    @app.get("/api/library/{name}/logo")
+    def get_library_logo(name: str) -> FileResponse:
+        logo = updater.library_logo_path(name)
+        if logo is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="logo not found"
+            )
         return FileResponse(logo, media_type="image/png")
 
     @app.get("/api/updates", response_model=UpdatesOverview)

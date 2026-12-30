@@ -39,6 +39,10 @@ def make_ble_client(calls: list[tuple[str, dict[str, str]]]) -> TestClient:
             return httpx.Response(200, text="success")
         if path == "/api-ble/get_robot_status":
             return httpx.Response(200, text="ready")
+        if path == "/api-ble/get_wifi_status":
+            return httpx.Response(200, text="1")
+        if path == "/api-ble/reset_onboarding":
+            return httpx.Response(200, text="done")
         if path == "/api-ble/do_auth":
             return httpx.Response(200, text="error authenticating")
         if path == "/api-ble/onboard":
@@ -107,3 +111,52 @@ def test_ble_wifi_flow_and_errors() -> None:
     assert onboard.json() == {"result": "done"}
     expected_wifi = {"ssid": "Home", "password": "secret", "authType": "1"}
     assert ("/api-ble/connect_wifi", expected_wifi) in calls
+
+
+def test_ble_wifi_status_and_reset_onboarding() -> None:
+    calls: list[tuple[str, dict[str, str]]] = []
+    client = make_ble_client(calls)
+
+    wifi_status = client.get("/api/robots/ble/wifi-status")
+    reset_onboarding = client.post("/api/robots/ble/reset-onboarding")
+
+    assert wifi_status.status_code == 200
+    assert wifi_status.json() == {"result": "1"}
+    assert reset_onboarding.status_code == 200
+    assert reset_onboarding.json() == {"result": "done"}
+    assert any(path == "/api-ble/get_wifi_status" for path, _form in calls)
+    assert any(path == "/api-ble/reset_onboarding" for path, _form in calls)
+
+
+def test_ble_network_status_endpoint() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api-ble/network-status":
+            return httpx.Response(
+                200,
+                json={
+                    "last_seen": "2026-12-29T22:00:00Z",
+                    "remote_addr": "192.168.1.50",
+                    "source": "http-check",
+                },
+            )
+        return httpx.Response(404, text="not found")
+
+    unused = Path("unused")
+    settings = Settings(plugins_dir=unused, data_dir=unused)
+    app = create_app(
+        settings=settings,
+        engine=FakeEngine(),
+        chipper_client=ChipperClient(
+            "http://chipper", transport=httpx.MockTransport(handler)
+        ),
+    )
+    client = TestClient(app)
+
+    response = client.get("/api/robots/ble/network-status")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "last_seen": "2026-12-29T22:00:00Z",
+        "remote_addr": "192.168.1.50",
+        "source": "http-check",
+    }

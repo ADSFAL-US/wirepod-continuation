@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import subprocess
 import threading
@@ -12,11 +13,20 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any, Protocol
 
 from .config import Settings
 from .docker_engine import ContainerEngine
-from .schemas import ConflictInfo, UpdateSettings, UpdatesOverview, UpdateStatus
+from .doh import DohResolver
+from .manifests import PLUGIN_NAME_RE, ManifestError, load_plugin_manifest
+from .schemas import (
+    ConflictInfo,
+    LibraryPluginInfo,
+    UpdateSettings,
+    UpdatesOverview,
+    UpdateStatus,
+)
 from .self_replace import DockerSelfUpdater
 
 logger = logging.getLogger(__name__)
@@ -33,7 +43,8 @@ IGNORED_DIRS = {
     "venv",
 }
 IGNORED_FILES = {".DS_Store", "Thumbs.db"}
-GIT_TIMEOUT = 120
+GIT_TIMEOUT = 30
+PLUGIN_CHECK_TTL_SECONDS = 10.0
 
 
 class GitError(Exception):
@@ -41,6 +52,10 @@ class GitError(Exception):
 
 
 class PluginUpdateNotFound(Exception):
+    pass
+
+
+class LibraryPluginNotFound(Exception):
     pass
 
 
@@ -70,18 +85,22 @@ class UpdateManager:
         plugin_manager: PluginRestarter,
         engine: ContainerEngine,
         self_updater: SelfUpdater | None = None,
+        doh_resolver: DohResolver | None = None,
         git_binary: str = "git",
     ) -> None:
         self.settings = settings
         self._plugin_manager = plugin_manager
         self._engine = engine
         self._self_updater = self_updater or DockerSelfUpdater(settings.core_container_name)
+        self._doh = doh_resolver or DohResolver(settings.doh_url)
         self._git_binary = git_binary
         self._lock = threading.RLock()
         self._op_lock = threading.RLock()
         self._scheduler: NightlyScheduler | None = None
         self._state_path = settings.data_dir / "updates.json"
         self._state = self._load_state()
+        self._plugin_check_at = 0.0
+        self._plugin_check_names: tuple[str, ...] = ()
 
     def start_scheduler(self) -> None:
         with self._lock:
@@ -221,6 +240,7 @@ class UpdateManager:
                 self._state.settings["plugins_auto_update"] = bool(plugins_auto_update)
             if nightly_release is not None:
                 self._state.settings["nightly_release"] = bool(nightly_release)
+            self._plugin_check_at = 0.0
             self._save_state()
             return UpdateSettings.model_validate(self._state.settings)
 
@@ -236,7 +256,62 @@ class UpdateManager:
 
     # --- git helpers ---------------------------------------------------------
 
+    def _remote_url(self, repo: Path, remote: str) -> str | None:
+        command = [
+            self._git_binary,
+            "-c",
+            "safe.directory=*",
+            "-C",
+            str(repo),
+            "remote",
+            "get-url",
+            remote,
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=5, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        url = result.stdout.strip()
+        return url or None
+
+    def _prepare_doh(self, cwd: Path, args: tuple[str, ...]) -> None:
+        if not args or not self._doh.enabled or args[0] not in ("fetch", "clone"):
+            return
+        urls: list[str] = []
+        if args[0] == "clone":
+            if "--" in args:
+                index = args.index("--")
+                if index + 1 < len(args):
+                    urls.append(args[index + 1])
+            else:
+                for arg in args[1:]:
+                    if "://" in arg or arg.startswith("git@"):
+                        urls.append(arg)
+                        break
+        else:
+            remote: str | None = None
+            for arg in args[1:]:
+                if arg.startswith("-"):
+                    continue
+                remote = arg
+                break
+            if remote is not None:
+                if "://" in remote or remote.startswith("git@"):
+                    urls.append(remote)
+                else:
+                    url = self._remote_url(cwd, remote)
+                    if url:
+                        urls.append(url)
+        for url in urls:
+            try:
+                self._doh.ensure_hosts(url)
+            except Exception as exc:
+                logger.warning("DoH pre-resolution failed for %s: %s", url, exc)
+
     def _git(self, cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        self._prepare_doh(cwd, args)
         command = [self._git_binary, "-c", "safe.directory=*", "-C", str(cwd), *args]
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         try:
@@ -340,6 +415,77 @@ class UpdateManager:
             self._git(cache, "reset", "--quiet", "--hard", f"refs/remotes/origin/{branch}")
         commit = self._git(cache, "rev-parse", "HEAD").stdout.strip()
         return cache, commit
+
+    # --- base plugin library -------------------------------------------------
+
+    def list_library_plugins(self) -> list[LibraryPluginInfo]:
+        with self._op_lock:
+            cache, commit = self._library_cache()
+            installed = set(self._installed_plugins())
+            plugins: list[LibraryPluginInfo] = []
+            for entry in sorted(cache.iterdir()):
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                if not (entry / "Dockerfile").is_file() or not (entry / "methods.json").is_file():
+                    continue
+                try:
+                    manifest = load_plugin_manifest(entry)
+                except ManifestError:
+                    continue
+                plugins.append(
+                    LibraryPluginInfo(
+                        name=entry.name,
+                        description=_readme_description(entry),
+                        installed=entry.name in installed,
+                        has_logo=(entry / "logo.png").is_file(),
+                        dependencies=manifest.dependencies,
+                        recommends=manifest.recommends,
+                        commit=commit or None,
+                    )
+                )
+            return plugins
+
+    def library_source(self, name: str) -> tuple[Path, str, str]:
+        if not PLUGIN_NAME_RE.match(name):
+            raise LibraryPluginNotFound(name)
+        with self._op_lock:
+            cache, commit = self._library_cache()
+            source = cache / name
+            if (
+                not source.is_dir()
+                or not (source / "Dockerfile").is_file()
+                or not (source / "methods.json").is_file()
+            ):
+                raise LibraryPluginNotFound(name)
+            try:
+                load_plugin_manifest(source)
+            except ManifestError as exc:
+                raise LibraryPluginNotFound(name) from exc
+            return source, commit, self._tree_digest(source)
+
+    def library_logo_path(self, name: str) -> Path | None:
+        if not PLUGIN_NAME_RE.match(name):
+            return None
+        cache = self.settings.data_dir / "update_cache" / "base-plugins"
+        logo = cache / name / "logo.png"
+        return logo if logo.is_file() else None
+
+    def record_library_install(self, name: str, digest: str, commit: str) -> UpdateStatus:
+        self._set_baseline(name, digest)
+        return self._store_plugin_state(
+            name,
+            {
+                "status": "up_to_date",
+                "current": digest[:7],
+                "latest": digest[:7],
+                "last_checked": self._now(),
+                "message": "",
+                "source": "library",
+                "conflict": False,
+                "conflict_detail": "",
+                "commit": commit,
+            },
+        )
 
     # --- core updates --------------------------------------------------------
 
@@ -513,20 +659,25 @@ class UpdateManager:
                         "current": self._short(current),
                         "latest": self._short(current),
                         "last_checked": self._now(),
-                        "message": "Пересборка ядра…",
+                        "message": "Пересборка ядра и chipper…",
                         "conflict": False,
                         "conflict_detail": "",
                     }
                 )
                 try:
+                    self._engine.build_image(repo / "chipper", self.settings.chipper_image)
                     self._engine.build_image(repo / "core", self.settings.core_image)
+                    self._engine.replace_container(
+                        self.settings.chipper_container_name,
+                        self.settings.chipper_image,
+                    )
                     self._self_updater.replace(self.settings.core_image)
                 except Exception as exc:
-                    logger.exception("failed to rebuild core")
+                    logger.exception("failed to rebuild core or chipper")
                     return self._store_core_state(
                         {
                             "status": "error",
-                            "message": f"Не удалось пересобрать ядро: {exc}",
+                            "message": f"Не удалось пересобрать ядро или chipper: {exc}",
                         }
                     )
                 return self._store_core_state(
@@ -535,7 +686,7 @@ class UpdateManager:
                         "current": self._short(current),
                         "latest": self._short(current),
                         "last_checked": self._now(),
-                        "message": "Ядро обновлено, выполняется перезапуск",
+                        "message": "Ядро и chipper обновлены, выполняется перезапуск ядра",
                         "conflict": False,
                         "conflict_detail": "",
                     }
@@ -675,7 +826,22 @@ class UpdateManager:
 
     def check_plugins(self) -> dict[str, UpdateStatus]:
         with self._op_lock:
-            names = self._installed_plugins()
+            names = tuple(self._installed_plugins())
+            now = monotonic()
+            if (
+                names == self._plugin_check_names
+                and self._plugin_check_at > 0
+                and now - self._plugin_check_at < PLUGIN_CHECK_TTL_SECONDS
+            ):
+                with self._lock:
+                    cached = {
+                        name: UpdateStatus.model_validate(self._state.plugins[name])
+                        for name in names
+                        if name in self._state.plugins
+                    }
+                if len(cached) == len(names):
+                    return cached
+            logger.info("checking plugin updates for %d plugins", len(names))
             cache: Path | None = None
             commit = ""
             library_error: GitError | None = None
@@ -687,6 +853,7 @@ class UpdateManager:
                     cache, commit = self._library_cache()
                 except GitError as exc:
                     library_error = exc
+                    logger.warning("cannot refresh plugin library: %s", exc)
             results: dict[str, UpdateStatus] = {}
             for name in names:
                 plugin_dir = self.settings.plugins_dir / name
@@ -742,6 +909,8 @@ class UpdateManager:
                             "conflict_detail": "",
                         },
                     )
+            self._plugin_check_names = names
+            self._plugin_check_at = monotonic()
             return results
 
     def _restart_plugin(self, name: str) -> str | None:
@@ -755,9 +924,11 @@ class UpdateManager:
 
     def update_plugin(self, name: str, *, force: bool = False) -> UpdateStatus:
         with self._op_lock:
+            self._plugin_check_at = 0.0
             plugin_dir = self.settings.plugins_dir / name
             if not plugin_dir.is_dir():
                 raise PluginUpdateNotFound(name)
+            logger.info("updating plugin %s (force=%s)", name, force)
             try:
                 if self._is_git_repo(plugin_dir):
                     return self._update_git_plugin(name, plugin_dir, force=force)
@@ -990,6 +1161,38 @@ class UpdateManager:
                 status = self.check_core()
                 if status.status == "available":
                     self.update_core()
+
+
+def _readme_description(plugin_dir: Path) -> str:
+    readme = plugin_dir / "README.md"
+    if not readme.is_file():
+        return ""
+    try:
+        lines = readme.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    paragraph: list[str] = []
+    started = False
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            if started:
+                break
+            continue
+        if line.startswith(("#", "![", "[![", "<", "```", "|", "---")):
+            if started:
+                break
+            continue
+        started = True
+        paragraph.append(line)
+    if not paragraph:
+        return ""
+    text = " ".join(paragraph)
+    text = re.sub(r"[*_`]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > 220:
+        text = text[:217].rstrip() + "…"
+    return text
 
 
 class NightlyScheduler:

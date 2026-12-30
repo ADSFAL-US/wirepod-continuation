@@ -12,7 +12,8 @@ services:
       CHIPPER_HTTP_ADDR: "0.0.0.0:8085"
       CHIPPER_EPOD_DIR: /app/epod
     ports:
-      - "127.0.0.1:8084:8084"
+      # Original wire-pod exposes the chipper TLS listener at 8084 for Vector 2.0.1 compatibility.
+      - "8084:8084"
       - "127.0.0.1:8085:8085"
     volumes:
       - /run/dbus:/run/dbus
@@ -39,8 +40,11 @@ services:
       WIREPOD_CORE_BRANCH: main
       WIREPOD_CORE_IMAGE: wirepod/vectorpod-core:local
       WIREPOD_CORE_CONTAINER: vectorpod-core
+      WIREPOD_CHIPPER_IMAGE: wirepod/chipper:local
+      WIREPOD_CHIPPER_CONTAINER: chipper
       WIREPOD_PLUGIN_LIBRARY_URL: https://github.com/ADSFAL-US/wirepod-continuation-base-plugins-library.git
       WIREPOD_PLUGIN_LIBRARY_BRANCH: main
+      WIREPOD_DOH_URL: https://1.1.1.1/dns-query,https://8.8.8.8/resolve
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

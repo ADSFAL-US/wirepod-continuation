@@ -71,11 +71,27 @@ class InstallRequest(BaseModel):
     url: str
 
 
+class LibraryPluginInfo(BaseModel):
+    name: str
+    description: str = ""
+    installed: bool = False
+    has_logo: bool = False
+    dependencies: list[str] = Field(default_factory=list)
+    recommends: list[str] = Field(default_factory=list)
+    commit: str | None = None
+
+
 class RobotInfo(BaseModel):
     esn: str
     name: str = ""
     ip: str = ""
     status: str = "active"
+
+
+class RobotConnectionInfo(BaseModel):
+    esn: str
+    ip: str
+    guid: str
 
 
 class BleConnectRequest(BaseModel):

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -102,9 +103,21 @@ func newGRPCServer(proc *processor.Processor) *grpc.Server {
 	return srv
 }
 
+func robotRemoteAddr(r *http.Request) string {
+	if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
+		return realIP
+	}
+	return r.RemoteAddr
+}
+
+func recordHTTPContact(r *http.Request, source string) {
+	vars.RecordRobotContact(source, robotRemoteAddr(r))
+}
+
 func serveHTTP(l net.Listener) error {
 	mux := http.NewServeMux()
 	okHandler := func(w http.ResponseWriter, r *http.Request) {
+		recordHTTPContact(r, "https-check")
 		w.Header().Set("Content-Type", "text/plain")
 		fmt.Fprint(w, "ok")
 	}
@@ -122,6 +135,10 @@ func serveHTTP(l net.Listener) error {
 func startControlServer() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api-ble/", botsetup.BluetoothSetupAPI)
+	mux.HandleFunc("/api-ble/network-status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(vars.GetRobotContact())
+	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"status":"ok","component":"chipper"}`)
@@ -136,6 +153,7 @@ func startControlServer() {
 
 	plain := http.NewServeMux()
 	plain.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+		recordHTTPContact(r, "http-check")
 		fmt.Fprint(w, "ok")
 	})
 	plainAddr := envOr("CHIPPER_HTTP_ADDR", "127.0.0.1:8085")

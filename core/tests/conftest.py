@@ -72,6 +72,9 @@ class FakeEngine:
             raise RuntimeError(f"run boom for {name}")
         self.containers[name] = "running"
 
+    def replace_container(self, name: str, image: str) -> None:
+        self.calls.append(("replace", name, image))
+
     def stop_container(self, name: str) -> None:
         self.calls.append(("stop", name))
         if name in self.containers:

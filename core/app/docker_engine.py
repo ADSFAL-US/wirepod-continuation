@@ -7,6 +7,8 @@ from typing import Any, Protocol
 import docker
 from docker.errors import DockerException, NotFound
 
+from .self_replace import replace_container
+
 
 @dataclass(frozen=True)
 class ContainerInfo:
@@ -23,6 +25,8 @@ class ContainerEngine(Protocol):
     def ensure_network(self) -> None: ...
 
     def build_image(self, context_dir: Path, tag: str) -> None: ...
+
+    def replace_container(self, name: str, image: str) -> None: ...
 
     def run_container(
         self,
@@ -69,6 +73,12 @@ class DockerEngine:
         except DockerException as exc:
             raise DockerEngineError(f"build failed for {tag}: {exc}") from exc
 
+    def replace_container(self, name: str, image: str) -> None:
+        try:
+            replace_container(self.client, name, image)
+        except DockerException as exc:
+            raise DockerEngineError(f"failed to replace container {name}: {exc}") from exc
+
     def run_container(
         self,
         name: str,
@@ -87,18 +97,23 @@ class DockerEngine:
             "restart_policy": {"Name": "unless-stopped"},
             "labels": {"wirepod.plugin": name, "wirepod.managed": "true"},
         }
+        volumes: dict[str, dict[str, str]] = {}
+        if runtime is not None and getattr(runtime, "cache", False):
+            volumes[f"wirepod-plugin-cache-{name}"] = {"bind": "/cache", "mode": "rw"}
         if runtime is not None and getattr(runtime, "network_mode", "bridge") == "host":
             kwargs["network_mode"] = "host"
             if getattr(runtime, "privileged", False):
                 kwargs["privileged"] = True
             if getattr(runtime, "dbus", False):
-                kwargs["volumes"] = ["/run/dbus:/run/dbus:ro"]
+                volumes["/run/dbus"] = {"bind": "/run/dbus", "mode": "ro"}
             devices = list(getattr(runtime, "devices", []) or [])
             if devices:
                 kwargs["devices"] = devices
         else:
             kwargs["network"] = network
             kwargs["ports"] = {f"{container}/tcp": host for container, host in ports.items()}
+        if volumes:
+            kwargs["volumes"] = volumes
         try:
             self.client.containers.run(**kwargs)
         except DockerException as exc:

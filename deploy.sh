@@ -103,21 +103,31 @@ PLUGIN_NAMES=(
   "wirepod-wui"
   "wirepod-mdns"
   "wirepod-agent-server"
+  "wirepod-steering-wheel"
+  "wirepod-grpc-adapter"
   "wirepod-openai-provider"
   "wirepod-lmstudio-provider"
   "wirepod-openrouter-provider"
   "wirepod-deepseek-provider"
+  "wirepod-custom-hey-vector"
+  "wirepod-sr"
+  "wirepod-tts"
 )
 PLUGIN_DESCRIPTIONS=(
   "Веб-интерфейс управления (рекомендуется)"
   "mDNS, локальные домены и nginx-маршрутизация (host network)"
   "Агентная среда: tool calls, MCP"
+  "Управление роботом: интенты, кнопки в WUI и инструменты агента"
+  "gRPC-адаптер робота: интенты, аудио, фото, AudioFeed"
   "Провайдер OpenAI для agent-server"
   "Провайдер LM Studio для agent-server"
   "Провайдер OpenRouter для agent-server"
   "Провайдер DeepSeek для agent-server"
+  "Кастомная кодовая фраза (tiny Vosk) через AudioFeed"
+  "Распознавание речи: Whisper / Vosk"
+  "Синтез речи Piper + post-FX под Vector"
 )
-PLUGIN_DEFAULTS=(1 1 1 0 0 0 0)
+PLUGIN_DEFAULTS=(1 1 1 1 1 0 0 0 0 0 0 0)
 
 PLUGIN_LIBRARY_DIR=""
 prepare_plugin_library() {
@@ -181,7 +191,37 @@ done
 
 echo -e ""
 echo -e "${c_bold}Установка выбранных плагинов${c_reset}"
+if [[ "${#select_plugins[@]}" -gt 0 ]]; then
+  prepare_plugin_library || true
+fi
+
+INSTALL_QUEUE=()
+QUEUE_SEEN=" "
+enqueue_with_dependencies() {
+  local name="$1" reason="${2:-user}" dep deps deps_file
+  if [[ "$QUEUE_SEEN" == *" $name "* ]]; then
+    return 0
+  fi
+  QUEUE_SEEN+="$name "
+  if [[ -n "$PLUGIN_LIBRARY_DIR" ]]; then
+    deps_file="$PLUGIN_LIBRARY_DIR/$name/dependencies.json"
+    if [[ -f "$deps_file" ]]; then
+      deps="$(tr -d '\r\n' < "$deps_file" | grep -o '"[a-z0-9][a-z0-9_-]*"' | tr -d '"' || true)"
+      for dep in $deps; do
+        if [[ "$reason" != "user" && ! -d "$PROJECT_DIR/plugins/$dep" ]]; then
+          info "  + $dep будет установлен автоматически ($reason)"
+        fi
+        enqueue_with_dependencies "$dep" "зависимость для $name"
+      done
+    fi
+  fi
+  INSTALL_QUEUE+=("$name")
+}
+
 for name in "${select_plugins[@]}"; do
+  enqueue_with_dependencies "$name" "user"
+done
+for name in "${INSTALL_QUEUE[@]}"; do
   install_plugin "$name" || true
 done
 if [[ -n "$PLUGIN_LIBRARY_DIR" ]]; then

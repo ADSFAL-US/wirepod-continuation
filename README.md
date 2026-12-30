@@ -77,13 +77,22 @@
 
 | Плагин                        | Описание                                                                 |
 |-------------------------------|--------------------------------------------------------------------------|
-| **wirepod-wui**               | Веб-сервер с WUI для настройки компонентов из-под графики                |
+| **wirepod-wui**               | Веб-сервер с WUI для настройки компонентов из-под графики; вкладка «Базовая библиотека» ставит плагины библиотеки в один клик |
 | **wirepod-mdns**              | mDNS, локальные домены и маршрутизация nginx (escapepod.local → chipper, домен панели → WUI) |
 | **wirepod-agent-server**      | Полноценная агентная среда. Поддержка tool calls и MCP, передача запросов внешнему провайдеру |
+| **wirepod-steering-wheel**    | Управление роботами Vector: каталог интентов, отправка по кнопкам в WUI и инструменты для агента |
+| **wirepod-grpc-adapter**      | gRPC-адаптер AppIntent для роботов Vector (обязательная зависимость wirepod-steering-wheel) |
 | **wirepod-openai-provider**   | Работа с OpenAI API для agent-server                                     |
 | **wirepod-lmstudio-provider** | Работа с LM Studio для agent-server                                      |
 | **wirepod-openrouter-provider** | Работа с OpenRouter для agent-server                                   |
 | **wirepod-deepseek-provider** | Работа с DeepSeek Platform для agent-server                              |
+| **wirepod-custom-hey-vector** | Серверный детект кодовой фразы (tiny Vosk, точное совпадение слов) через AudioFeed |
+| **wirepod-sr**                | Распознавание речи (Whisper / Vosk), VAD и передача текста в agent-server |
+| **wirepod-tts**               | Синтез речи Piper с post-FX под голос Vector и озвучка через steering-wheel |
+
+### Голосовой сценарий
+
+`wirepod-custom-hey-vector` слушает микрофон робота через `wirepod-grpc-adapter` (`AudioFeed`) и по кодовой фразе вызывает `wirepod-sr /listen`. `wirepod-sr` записывает реплику, распознаёт её Whisper/Vosk и отправляет текст в `wirepod-agent-server /voice_message`. Агент крутит цикл с tool calls (включая `take_photo` для vision-моделей), каждый свой текстовый ответ отправляет в `wirepod-tts /speak`; TTS применяет post-FX и пинает `wirepod-steering-wheel /speak`, который проигрывает PCM через `wirepod-grpc-adapter` на динамике Vector. Модели (Vosk, Whisper, голоса Piper) не скачиваются при установке — только после выбора в настройках и подтверждения (`confirm_model`), кешируются в Docker volume `wirepod-plugin-cache-<plugin>` (`/cache`).
 
 ---
 

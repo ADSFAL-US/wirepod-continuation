@@ -7,15 +7,21 @@ import pytest
 from app.main import create_app
 from app.plugins import PluginManager
 from app.proxy import PluginProxy
+from app.schemas import UpdateStatus
 from conftest import BootstrapTestClient, write_plugin
 
 
-def build_client(settings, engine, handler=None, installer=None):
+def build_client(settings, engine, handler=None, installer=None, updater=None):
     manager = PluginManager(settings, engine)
     transport = httpx.MockTransport(handler) if handler is not None else None
     proxy = PluginProxy(settings, transport=transport)
     app = create_app(
-        settings=settings, engine=engine, manager=manager, proxy=proxy, installer=installer
+        settings=settings,
+        engine=engine,
+        manager=manager,
+        proxy=proxy,
+        installer=installer,
+        updater=updater,
     )
     return BootstrapTestClient(app)
 
@@ -76,6 +82,105 @@ def test_robots_endpoint_reads_registry(settings, engine):
         {"esn": "0c01", "name": "Vector", "ip": "192.168.1.5", "status": "active"}
     ]
     assert connect.status_code == 501
+
+
+def test_robots_endpoint_reads_chipper_bot_info(settings, engine):
+    bot_dir = settings.data_dir / "chipper" / "jdocs"
+    bot_dir.mkdir(parents=True, exist_ok=True)
+    (bot_dir / "botSdkInfo.json").write_text(
+        json.dumps(
+            {
+                "global_guid": "test-guid",
+                "robots": [
+                    {
+                        "esn": "0c02",
+                        "ip_address": "192.168.1.97",
+                        "guid": "token-guid",
+                        "activated": True,
+                        "name": "Vector",
+                    },
+                    {
+                        "esn": "0c03",
+                        "ip_address": "192.168.1.98",
+                        "guid": "",
+                        "activated": False,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with build_client(settings, engine) as client:
+        listed = client.get("/api/robots")
+
+    assert listed.status_code == 200
+    assert listed.json() == [
+        {"esn": "0c02", "name": "Vector", "ip": "192.168.1.97", "status": "active"},
+        {"esn": "0c03", "name": "", "ip": "192.168.1.98", "status": "inactive"},
+    ]
+
+
+def test_robot_connection_endpoint_returns_ip_and_token(settings, engine):
+    bot_dir = settings.data_dir / "chipper" / "jdocs"
+    bot_dir.mkdir(parents=True, exist_ok=True)
+    (bot_dir / "botSdkInfo.json").write_text(
+        json.dumps(
+            {
+                "global_guid": "global-guid",
+                "robots": [
+                    {
+                        "esn": "0c02",
+                        "ip_address": "192.168.1.97",
+                        "guid": "robot-guid",
+                        "activated": True,
+                    },
+                    {
+                        "esn": "0c03",
+                        "ip_address": "192.168.1.98",
+                        "guid": "",
+                        "activated": False,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with build_client(settings, engine) as client:
+        own = client.get("/api/robots/0C02/connection")
+        fallback = client.get("/api/robots/0c03/connection")
+        missing = client.get("/api/robots/ghost/connection")
+
+    assert own.status_code == 200
+    assert own.json() == {
+        "esn": "0c02",
+        "ip": "192.168.1.97",
+        "guid": "robot-guid",
+    }
+    assert fallback.status_code == 200
+    assert fallback.json()["guid"] == "global-guid"
+    assert missing.status_code == 404
+
+
+def test_robot_connection_endpoint_rejects_incomplete_info(settings, engine):
+    bot_dir = settings.data_dir / "chipper" / "jdocs"
+    bot_dir.mkdir(parents=True, exist_ok=True)
+    (bot_dir / "botSdkInfo.json").write_text(
+        json.dumps(
+            {
+                "global_guid": "",
+                "robots": [{"esn": "0c04", "ip_address": "192.168.1.99", "guid": ""}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with build_client(settings, engine) as client:
+        missing_guid = client.get("/api/robots/0c04/connection")
+
+    assert missing_guid.status_code == 409
+    assert "guid" in missing_guid.json()["detail"]
 
 
 def test_get_unknown_plugin_returns_404(settings, engine):
@@ -237,6 +342,38 @@ def test_updates_overview_and_settings_endpoint(settings, engine):
     assert updated.json()["nightly_release"] is True
     assert after.json()["settings"]["core_auto_update"] is False
     assert after.json()["settings"]["nightly_release"] is True
+
+
+class FakeUpdater:
+    def __init__(self):
+        self.updated = []
+        self.checked = False
+
+    def start_scheduler(self):
+        pass
+
+    def stop_scheduler(self):
+        pass
+
+    def update_plugin(self, name):
+        self.updated.append(name)
+        return UpdateStatus(status="updated", message="ok")
+
+    def check_plugins(self):
+        self.checked = True
+        return {}
+
+
+def test_update_plugin_endpoint_calls_update_not_check(settings, engine):
+    write_plugin(settings.plugins_dir, "demo")
+    updater = FakeUpdater()
+    with build_client(settings, engine, updater=updater) as client:
+        response = client.post("/api/plugins/demo/update")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "updated"
+    assert updater.updated == ["demo"]
+    assert updater.checked is False
 
 
 def test_plugin_readme_and_logo_endpoints(settings, engine):
