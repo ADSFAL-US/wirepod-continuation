@@ -48,10 +48,12 @@ services:
       WIREPOD_PLUGIN_LIBRARY_BRANCH: main
       WIREPOD_DOH_URL: https://1.1.1.1/dns-query,https://8.8.8.8/resolve
       WIREPOD_DOCKER_BUILDKIT: "1"
+      WIREPOD_HOST_ROOT: /host
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - /:/host:ro
       - ./:/repo
       - ./plugins:/app/plugins
       - ./data:/app/data

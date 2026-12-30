@@ -69,7 +69,10 @@ class PluginManager:
     ) -> None:
         self.settings = settings
         self.engine = engine
-        self._monitor = monitor or SystemMonitor(disk_path=settings.data_dir)
+        self._monitor = monitor or SystemMonitor(
+            disk_path=settings.data_dir,
+            host_root=settings.host_root,
+        )
         self._lock = threading.RLock()
         self._lifecycle_locks: dict[str, threading.RLock] = {}
         self._manifests: dict[str, PluginManifest] = {}

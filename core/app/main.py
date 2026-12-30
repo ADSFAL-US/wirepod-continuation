@@ -237,7 +237,10 @@ def create_app(
     configure_logging()
     settings = settings or Settings.from_env()
     engine = engine or DockerEngine(network_name=settings.network_name)
-    monitor = monitor or SystemMonitor(disk_path=settings.data_dir)
+    monitor = monitor or SystemMonitor(
+        disk_path=settings.data_dir,
+        host_root=settings.host_root,
+    )
     manager = manager or PluginManager(settings, engine, monitor=monitor)
     options_store = OptionsStore(settings.data_dir)
     proxy = proxy or PluginProxy(settings)
