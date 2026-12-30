@@ -97,18 +97,23 @@ class DockerEngine:
             "restart_policy": {"Name": "unless-stopped"},
             "labels": {"wirepod.plugin": name, "wirepod.managed": "true"},
         }
+        volumes: dict[str, dict[str, str]] = {}
+        if runtime is not None and getattr(runtime, "cache", False):
+            volumes[f"wirepod-plugin-cache-{name}"] = {"bind": "/cache", "mode": "rw"}
         if runtime is not None and getattr(runtime, "network_mode", "bridge") == "host":
             kwargs["network_mode"] = "host"
             if getattr(runtime, "privileged", False):
                 kwargs["privileged"] = True
             if getattr(runtime, "dbus", False):
-                kwargs["volumes"] = ["/run/dbus:/run/dbus:ro"]
+                volumes["/run/dbus"] = {"bind": "/run/dbus", "mode": "ro"}
             devices = list(getattr(runtime, "devices", []) or [])
             if devices:
                 kwargs["devices"] = devices
         else:
             kwargs["network"] = network
             kwargs["ports"] = {f"{container}/tcp": host for container, host in ports.items()}
+        if volumes:
+            kwargs["volumes"] = volumes
         try:
             self.client.containers.run(**kwargs)
         except DockerException as exc:

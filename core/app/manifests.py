@@ -50,6 +50,7 @@ class RuntimeSpec(BaseModel):
     privileged: bool = False
     dbus: bool = False
     devices: list[str] = Field(default_factory=list)
+    cache: bool = True
 
 
 class MethodsManifest(BaseModel):

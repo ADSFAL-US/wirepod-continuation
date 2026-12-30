@@ -109,19 +109,25 @@ PLUGIN_NAMES=(
   "wirepod-lmstudio-provider"
   "wirepod-openrouter-provider"
   "wirepod-deepseek-provider"
+  "wirepod-custom-hey-vector"
+  "wirepod-sr"
+  "wirepod-tts"
 )
 PLUGIN_DESCRIPTIONS=(
   "Веб-интерфейс управления (рекомендуется)"
   "mDNS, локальные домены и nginx-маршрутизация (host network)"
   "Агентная среда: tool calls, MCP"
   "Управление роботом: интенты, кнопки в WUI и инструменты агента"
-  "gRPC-адаптер AppIntent для роботов Vector (зависимость steering-wheel)"
+  "gRPC-адаптер робота: интенты, аудио, фото, AudioFeed"
   "Провайдер OpenAI для agent-server"
   "Провайдер LM Studio для agent-server"
   "Провайдер OpenRouter для agent-server"
   "Провайдер DeepSeek для agent-server"
+  "Кастомная кодовая фраза (tiny Vosk) через AudioFeed"
+  "Распознавание речи: Whisper / Vosk"
+  "Синтез речи Piper + post-FX под Vector"
 )
-PLUGIN_DEFAULTS=(1 1 1 1 1 0 0 0 0)
+PLUGIN_DEFAULTS=(1 1 1 1 1 0 0 0 0 0 0 0)
 
 PLUGIN_LIBRARY_DIR=""
 prepare_plugin_library() {
