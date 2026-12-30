@@ -189,16 +189,15 @@ class SystemMonitor:
                 continue
             if usage.total <= 0:
                 continue
+            usage_key = (int(usage.total), int(usage.used), int(usage.free))
+            if usage_key in seen_usage:
+                continue
             st_dev = getattr(stat_result, "st_dev", None)
             if isinstance(st_dev, int):
                 if st_dev in seen_devices:
                     continue
                 seen_devices.add(st_dev)
-            else:
-                key = (int(usage.total), int(usage.free))
-                if key in seen_usage:
-                    continue
-                seen_usage.add(key)
+            seen_usage.add(usage_key)
             disks.append(
                 self._usage_to_disk(
                     usage,
@@ -273,6 +272,22 @@ class SystemMonitor:
         swap_used = max(0, swap_total - swap_free)
         swap_percent = round(swap_used / swap_total * 100.0, 1) if swap_total > 0 else 0.0
         disks = self._disk_snapshots()
+        if disks:
+            total_disk = sum(item.total_bytes for item in disks)
+            used_disk = sum(item.used_bytes for item in disks)
+            free_disk = sum(item.free_bytes for item in disks)
+            disk_percent = (
+                round(used_disk / total_disk * 100.0, 1) if total_disk > 0 else 0.0
+            )
+            aggregate_disk = DiskMetrics(
+                mountpoint="all",
+                total_bytes=total_disk,
+                used_bytes=used_disk,
+                free_bytes=free_disk,
+                percent=disk_percent,
+            )
+        else:
+            aggregate_disk = DiskMetrics()
         return SystemMetrics(
             cpu=CpuMetrics(percent=self.cpu_percent(), cores=_cpu_cores()),
             memory=MemoryMetrics(
@@ -290,7 +305,7 @@ class SystemMonitor:
                 swap_free_bytes=swap_free,
                 swap_percent=swap_percent,
             ),
-            disk=disks[0] if disks else DiskMetrics(),
+            disk=aggregate_disk,
             disks=disks,
             active_builds=max(0, int(active_builds)),
             queued_builds=max(0, int(queued_builds)),
