@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import subprocess
 import threading
@@ -18,7 +19,14 @@ from typing import Any, Protocol
 from .config import Settings
 from .docker_engine import ContainerEngine
 from .doh import DohResolver
-from .schemas import ConflictInfo, UpdateSettings, UpdatesOverview, UpdateStatus
+from .manifests import PLUGIN_NAME_RE, ManifestError, load_plugin_manifest
+from .schemas import (
+    ConflictInfo,
+    LibraryPluginInfo,
+    UpdateSettings,
+    UpdatesOverview,
+    UpdateStatus,
+)
 from .self_replace import DockerSelfUpdater
 
 logger = logging.getLogger(__name__)
@@ -44,6 +52,10 @@ class GitError(Exception):
 
 
 class PluginUpdateNotFound(Exception):
+    pass
+
+
+class LibraryPluginNotFound(Exception):
     pass
 
 
@@ -403,6 +415,77 @@ class UpdateManager:
             self._git(cache, "reset", "--quiet", "--hard", f"refs/remotes/origin/{branch}")
         commit = self._git(cache, "rev-parse", "HEAD").stdout.strip()
         return cache, commit
+
+    # --- base plugin library -------------------------------------------------
+
+    def list_library_plugins(self) -> list[LibraryPluginInfo]:
+        with self._op_lock:
+            cache, commit = self._library_cache()
+            installed = set(self._installed_plugins())
+            plugins: list[LibraryPluginInfo] = []
+            for entry in sorted(cache.iterdir()):
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                if not (entry / "Dockerfile").is_file() or not (entry / "methods.json").is_file():
+                    continue
+                try:
+                    manifest = load_plugin_manifest(entry)
+                except ManifestError:
+                    continue
+                plugins.append(
+                    LibraryPluginInfo(
+                        name=entry.name,
+                        description=_readme_description(entry),
+                        installed=entry.name in installed,
+                        has_logo=(entry / "logo.png").is_file(),
+                        dependencies=manifest.dependencies,
+                        recommends=manifest.recommends,
+                        commit=commit or None,
+                    )
+                )
+            return plugins
+
+    def library_source(self, name: str) -> tuple[Path, str, str]:
+        if not PLUGIN_NAME_RE.match(name):
+            raise LibraryPluginNotFound(name)
+        with self._op_lock:
+            cache, commit = self._library_cache()
+            source = cache / name
+            if (
+                not source.is_dir()
+                or not (source / "Dockerfile").is_file()
+                or not (source / "methods.json").is_file()
+            ):
+                raise LibraryPluginNotFound(name)
+            try:
+                load_plugin_manifest(source)
+            except ManifestError as exc:
+                raise LibraryPluginNotFound(name) from exc
+            return source, commit, self._tree_digest(source)
+
+    def library_logo_path(self, name: str) -> Path | None:
+        if not PLUGIN_NAME_RE.match(name):
+            return None
+        cache = self.settings.data_dir / "update_cache" / "base-plugins"
+        logo = cache / name / "logo.png"
+        return logo if logo.is_file() else None
+
+    def record_library_install(self, name: str, digest: str, commit: str) -> UpdateStatus:
+        self._set_baseline(name, digest)
+        return self._store_plugin_state(
+            name,
+            {
+                "status": "up_to_date",
+                "current": digest[:7],
+                "latest": digest[:7],
+                "last_checked": self._now(),
+                "message": "",
+                "source": "library",
+                "conflict": False,
+                "conflict_detail": "",
+                "commit": commit,
+            },
+        )
 
     # --- core updates --------------------------------------------------------
 
@@ -1078,6 +1161,38 @@ class UpdateManager:
                 status = self.check_core()
                 if status.status == "available":
                     self.update_core()
+
+
+def _readme_description(plugin_dir: Path) -> str:
+    readme = plugin_dir / "README.md"
+    if not readme.is_file():
+        return ""
+    try:
+        lines = readme.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    paragraph: list[str] = []
+    started = False
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            if started:
+                break
+            continue
+        if line.startswith(("#", "![", "[![", "<", "```", "|", "---")):
+            if started:
+                break
+            continue
+        started = True
+        paragraph.append(line)
+    if not paragraph:
+        return ""
+    text = " ".join(paragraph)
+    text = re.sub(r"[*_`]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > 220:
+        text = text[:217].rstrip() + "…"
+    return text
 
 
 class NightlyScheduler:

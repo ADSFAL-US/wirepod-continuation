@@ -8,6 +8,17 @@ from pathlib import Path
 from .manifests import PLUGIN_NAME_RE
 
 ALLOWED_PREFIXES = ("https://", "http://", "git@", "file://")
+IGNORED_COPY_NAMES = (
+    ".git",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".venv",
+    "__pycache__",
+    "dist",
+    "node_modules",
+    "venv",
+)
 
 
 class PluginInstallError(Exception):
@@ -55,6 +66,28 @@ class PluginInstaller:
         except OSError as exc:
             shutil.rmtree(tmp, ignore_errors=True)
             raise PluginInstallError(f"failed to move cloned plugin: {exc}") from exc
+        return name
+
+    def install_directory(self, source: Path, name: str) -> str:
+        if not PLUGIN_NAME_RE.match(name):
+            raise PluginInstallError(f"invalid plugin name: {name!r}")
+        if not source.is_dir():
+            raise PluginInstallError(f"source directory does not exist: {source}")
+        target = self._plugins_dir / name
+        if target.exists():
+            raise PluginInstallError(f"plugin '{name}' is already installed")
+        self._plugins_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self._plugins_dir / f".install-{name}-{uuid.uuid4().hex[:8]}"
+        try:
+            shutil.copytree(
+                source,
+                tmp,
+                ignore=shutil.ignore_patterns(*IGNORED_COPY_NAMES),
+            )
+            tmp.rename(target)
+        except OSError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise PluginInstallError(f"failed to copy plugin: {exc}") from exc
         return name
 
     @staticmethod

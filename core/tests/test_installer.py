@@ -70,3 +70,43 @@ def test_failed_clone_cleans_up(tmp_path: Path):
     with pytest.raises(PluginInstallError, match="git clone failed"):
         installer.install((tmp_path / "does-not-exist").as_uri())
     assert not list((tmp_path / "plugins").glob(".install-*"))
+
+
+def test_install_directory_copies_plugin(tmp_path: Path):
+    source = tmp_path / "library" / "wirepod-demo"
+    source.mkdir(parents=True)
+    (source / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (source / "methods.json").write_text('{"methods": []}', encoding="utf-8")
+    (source / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (source / ".git").mkdir()
+    (source / ".git" / "HEAD").write_text("ref\n", encoding="utf-8")
+    (source / "__pycache__").mkdir()
+    (source / "__pycache__" / "x.pyc").write_bytes(b"x")
+    plugins_dir = tmp_path / "plugins"
+    installer = PluginInstaller(plugins_dir)
+
+    name = installer.install_directory(source, "wirepod-demo")
+
+    assert name == "wirepod-demo"
+    target = plugins_dir / "wirepod-demo"
+    assert (target / "Dockerfile").is_file()
+    assert (target / "README.md").read_text(encoding="utf-8") == "# Demo\n"
+    assert not (target / ".git").exists()
+    assert not (target / "__pycache__").exists()
+    assert not list(plugins_dir.glob(".install-*"))
+
+
+def test_install_directory_rejects_existing_and_invalid_name(tmp_path: Path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    plugins_dir = tmp_path / "plugins"
+    write_plugin(plugins_dir, "wirepod-demo")
+    installer = PluginInstaller(plugins_dir)
+
+    with pytest.raises(PluginInstallError, match="already installed"):
+        installer.install_directory(source, "wirepod-demo")
+    with pytest.raises(PluginInstallError, match="invalid plugin name"):
+        installer.install_directory(source, "../bad")
+    with pytest.raises(PluginInstallError, match="source directory"):
+        installer.install_directory(tmp_path / "missing", "wirepod-other")
