@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -28,6 +29,12 @@ def make_library_remote(tmp_path: Path) -> Path:
         "wirepod-demo/README.md": "# wirepod-demo\n\nДемо-плагин из библиотеки.\n",
         "wirepod-demo/logo.png": "PNGDATA",
         "wirepod-demo/dependencies.json": '["wirepod-base"]',
+        "wirepod-demo/resources.json": json.dumps(
+            {
+                "runtime": {"memory_mb": 128},
+                "build": {"memory_mb": 512, "network_mb": 64, "layers": 4},
+            }
+        ),
         "wirepod-other/Dockerfile": "FROM scratch\n",
         "wirepod-other/methods.json": '{"methods": []}',
         "wirepod-other/README.md": "# wirepod-other\n\nВторой плагин.\n",
@@ -81,7 +88,10 @@ def test_list_library_plugins(tmp_path: Path) -> None:
     assert demo["has_logo"] is True
     assert demo["dependencies"] == ["wirepod-base"]
     assert demo["commit"]
+    assert demo["resources"]["runtime"]["memory_mb"] == 128
+    assert demo["resources"]["build"]["layers"] == 4
     other = items["wirepod-other"]
+    assert other["resources"] is None
     assert other["description"] == "Второй плагин."
     assert other["installed"] is False
     assert other["has_logo"] is False

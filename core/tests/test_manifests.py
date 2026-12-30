@@ -163,6 +163,63 @@ def test_invalid_directory_name_is_rejected(settings):
         load_plugin_manifest(directory)
 
 
+def test_resources_manifest_is_loaded(settings):
+    directory = settings.plugins_dir / "heavy"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text("{}", encoding="utf-8")
+    (directory / "resources.json").write_text(
+        json.dumps(
+            {
+                "runtime": {"memory_mb": 256, "disk_mb": 1024, "network_mb": 128},
+                "build": {
+                    "memory_mb": 1536,
+                    "disk_mb": 2048,
+                    "network_mb": 512,
+                    "layers": 9,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = load_plugin_manifest(directory)
+
+    assert manifest.resources is not None
+    assert manifest.resources.runtime.memory_mb == 256
+    assert manifest.resources.runtime.disk_mb == 1024
+    assert manifest.resources.runtime.network_mb == 128
+    assert manifest.resources.build.memory_mb == 1536
+    assert manifest.resources.build.network_mb == 512
+    assert manifest.resources.build.layers == 9
+    assert manifest.resources.build_memory_bytes() == 1536 * 1024 * 1024
+    assert manifest.resources.download_bytes() == 512 * 1024 * 1024
+
+
+def test_resources_manifest_is_optional(settings):
+    directory = settings.plugins_dir / "minimal"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text("{}", encoding="utf-8")
+
+    manifest = load_plugin_manifest(directory)
+
+    assert manifest.resources is None
+
+
+def test_resources_manifest_rejects_negative_values(settings):
+    directory = settings.plugins_dir / "bad-resources"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text("{}", encoding="utf-8")
+    (directory / "resources.json").write_text(
+        json.dumps({"runtime": {"memory_mb": -10}}), encoding="utf-8"
+    )
+
+    with pytest.raises(ManifestError, match="resources.json"):
+        load_plugin_manifest(directory)
+
+
 def test_textarea_option_is_accepted(settings):
     directory = settings.plugins_dir / "ssh"
     directory.mkdir(parents=True)

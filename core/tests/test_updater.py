@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -430,6 +432,70 @@ def test_nightly_release_switches_core_and_library_channels(tmp_path: Path):
     updated_plugin = updater.update_plugin("wirepod-demo")
     assert updated_plugin.status == "updated"
     assert (plugin_dir / "app.py").read_text(encoding="utf-8") == "nightly"
+
+
+def test_update_all_plugins_reports_aggregate_network_and_layers(tmp_path: Path):
+    resources = {
+        "runtime": {"memory_mb": 64},
+        "build": {"memory_mb": 256, "network_mb": 10, "layers": 3},
+    }
+    library_files = {
+        "wirepod-a/Dockerfile": "FROM scratch\n",
+        "wirepod-a/methods.json": '{"methods": []}',
+        "wirepod-a/app.py": "old-a",
+        "wirepod-a/resources.json": json.dumps(resources),
+        "wirepod-b/Dockerfile": "FROM scratch\n",
+        "wirepod-b/methods.json": '{"methods": []}',
+        "wirepod-b/app.py": "old-b",
+        "wirepod-b/resources.json": json.dumps(
+            {
+                "runtime": {"memory_mb": 64},
+                "build": {"memory_mb": 256, "network_mb": 20, "layers": 5},
+            }
+        ),
+    }
+    remote = make_bare_remote(tmp_path, "library", library_files)
+    plugins_dir = tmp_path / "plugins"
+    for name in ("wirepod-a", "wirepod-b"):
+        plugin_dir = plugins_dir / name
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        (plugin_dir / "methods.json").write_text('{"methods": []}', encoding="utf-8")
+        (plugin_dir / "app.py").write_text(f"old-{name[-1]}", encoding="utf-8")
+    push_change(
+        tmp_path,
+        remote,
+        {"wirepod-a/app.py": "new-a", "wirepod-b/app.py": "new-b"},
+    )
+    updater, _engine, pm, _self_updater, _settings = make_update_manager(
+        tmp_path,
+        plugins_dir=plugins_dir,
+        library_url=remote.as_uri(),
+    )
+    assert updater.update_all_status().status == "idle"
+
+    started = updater.start_update_all()
+    assert started.status in ("idle", "running", "done")
+    assert started.targets == ["wirepod-a", "wirepod-b"]
+
+    deadline = time.monotonic() + 10
+    status = updater.update_all_status()
+    while status.status == "running" and time.monotonic() < deadline:
+        time.sleep(0.02)
+        status = updater.update_all_status()
+
+    assert status.status == "done"
+    assert status.total == 2
+    assert status.completed == 2
+    assert status.failed == 0
+    assert status.bytes_total == 30 * 1024 * 1024
+    assert status.bytes_done == 30 * 1024 * 1024
+    assert status.bytes_left == 0
+    assert status.layers_total == 8
+    assert status.layers_done == 8
+    assert status.layers_left == 0
+    assert sorted(pm.restarted) == ["wirepod-a", "wirepod-b"]
+    assert updater.update_all_status().finished_at is not None
 
 
 def test_update_settings_persist(tmp_path: Path):

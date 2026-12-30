@@ -19,6 +19,7 @@ def write_plugin(
     dependencies: list[str] | None = None,
     recommends: list[str] | None = None,
     options: list[dict[str, Any]] | None = None,
+    resources: dict[str, Any] | None = None,
     dockerfile: bool = True,
 ) -> Path:
     directory = plugins_dir / name
@@ -35,6 +36,8 @@ def write_plugin(
         (directory / "recommends.json").write_text(json.dumps(recommends), encoding="utf-8")
     if options is not None:
         (directory / "options.json").write_text(json.dumps({"options": options}), encoding="utf-8")
+    if resources is not None:
+        (directory / "resources.json").write_text(json.dumps(resources), encoding="utf-8")
     return directory
 
 
