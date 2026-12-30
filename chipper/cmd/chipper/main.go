@@ -199,7 +199,7 @@ func main() {
 	}
 
 	mux := cmux.New(listener)
-	proc := &processor.Processor{}
+	proc := processor.New()
 	grpcServer := newGRPCServer(proc)
 
 	go func() {
