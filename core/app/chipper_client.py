@@ -25,14 +25,23 @@ class ChipperClient:
     def close(self) -> None:
         self._client.close()
 
-    def ble(self, action: str, form: dict[str, Any] | None = None) -> str:
+    def _post(self, path: str, form: dict[str, Any] | None = None) -> str:
         try:
-            response = self._client.post(f"/api-ble/{action}", data=form or {})
+            response = self._client.post(path, data=form or {})
         except httpx.HTTPError as exc:
             raise ChipperError(f"cannot reach chipper: {exc}") from exc
         text = response.text.strip()
         if response.status_code >= 400:
             raise ChipperError(text or f"chipper returned HTTP {response.status_code}")
+        return text
+
+    def ble(self, action: str, form: dict[str, Any] | None = None) -> str:
+        return self._post(f"/api-ble/{action}", form)
+
+    def delete_robot(self, esn: str) -> str:
+        text = self._post("/api-robots/delete", {"esn": esn})
+        if text.startswith("error"):
+            raise ChipperError(text)
         return text
 
     def ble_json(self, action: str, form: dict[str, Any] | None = None) -> Any:

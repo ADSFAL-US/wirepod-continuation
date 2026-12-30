@@ -35,6 +35,13 @@ func MarkBotSeenByIP(ip string) {
 	}
 }
 
+func ClearBotSeen(esn string) {
+	esn = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(esn), "vic:"))
+	seenMu.Lock()
+	delete(lastSeen, esn)
+	seenMu.Unlock()
+}
+
 func BotLastSeen(esn string) (time.Time, bool) {
 	seenMu.Lock()
 	defer seenMu.Unlock()

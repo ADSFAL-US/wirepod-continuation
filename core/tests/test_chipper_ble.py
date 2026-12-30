@@ -128,6 +128,102 @@ def test_ble_wifi_status_and_reset_onboarding() -> None:
     assert any(path == "/api-ble/reset_onboarding" for path, _form in calls)
 
 
+def test_robot_disconnect_removes_chipper_bot_and_registry(tmp_path: Path) -> None:
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        form = dict(
+            pair.split("=", 1)
+            for pair in request.content.decode().split("&")
+            if pair
+        )
+        calls.append((request.url.path, form))
+        if request.url.path == "/api-robots/delete":
+            return httpx.Response(200, text="success")
+        return httpx.Response(404, text="not found")
+
+    settings = Settings(
+        plugins_dir=tmp_path / "plugins",
+        data_dir=tmp_path / "data",
+    )
+    settings.data_dir.mkdir(parents=True)
+    registry = settings.data_dir / "robots.json"
+    registry.write_text(
+        json.dumps(
+            [
+                {"esn": "0c02", "name": "One", "ip": "192.168.1.97", "status": "active"},
+                {"esn": "0c03", "name": "Two", "ip": "192.168.1.98", "status": "inactive"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    app = create_app(
+        settings=settings,
+        engine=FakeEngine(),
+        chipper_client=ChipperClient(
+            "http://chipper", transport=httpx.MockTransport(handler)
+        ),
+    )
+    client = TestClient(app)
+
+    response = client.delete("/api/robots/0C02")
+
+    assert response.status_code == 200
+    assert response.json() == {"esn": "0C02", "disconnected": True}
+    assert calls == [("/api-robots/delete", {"esn": "0C02"})]
+    remaining = json.loads(registry.read_text(encoding="utf-8"))
+    assert [item["esn"] for item in remaining] == ["0c03"]
+
+
+def test_robot_disconnect_reports_chipper_error_without_touching_registry(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="error: invalid esn")
+
+    settings = Settings(
+        plugins_dir=tmp_path / "plugins",
+        data_dir=tmp_path / "data",
+    )
+    settings.data_dir.mkdir(parents=True)
+    registry = settings.data_dir / "robots.json"
+    registry.write_text(
+        json.dumps([{"esn": "0c02", "name": "One", "ip": "", "status": "active"}]),
+        encoding="utf-8",
+    )
+    app = create_app(
+        settings=settings,
+        engine=FakeEngine(),
+        chipper_client=ChipperClient(
+            "http://chipper", transport=httpx.MockTransport(handler)
+        ),
+    )
+    client = TestClient(app)
+
+    response = client.delete("/api/robots/0c02")
+
+    assert response.status_code == 502
+    assert "invalid esn" in response.json()["detail"]
+    assert json.loads(registry.read_text(encoding="utf-8"))[0]["esn"] == "0c02"
+
+
+def test_robot_disconnect_rejects_invalid_esn(tmp_path: Path) -> None:
+    settings = Settings(
+        plugins_dir=tmp_path / "plugins",
+        data_dir=tmp_path / "data",
+    )
+    app = create_app(
+        settings=settings,
+        engine=FakeEngine(),
+        chipper_client=ChipperClient("http://chipper"),
+    )
+    client = TestClient(app)
+
+    response = client.delete("/api/robots/bad.esn")
+
+    assert response.status_code == 422
+
+
 def test_ble_network_status_endpoint() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api-ble/network-status":

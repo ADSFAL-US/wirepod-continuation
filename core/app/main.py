@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -45,6 +46,7 @@ from .schemas import (
     PluginInfo,
     PortInfo,
     RobotConnectionInfo,
+    RobotDisconnectResult,
     RobotInfo,
     UpdateSettings,
     UpdateSettingsUpdate,
@@ -57,6 +59,8 @@ from .updater import (
     PluginUpdateNotFound,
     UpdateManager,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def configure_logging() -> None:
@@ -124,6 +128,34 @@ def _load_robot_registry(path: Path) -> list[RobotInfo]:
             except ValueError:
                 continue
     return robots
+
+
+def _remove_robot_from_registry(path: Path, esn: str) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, list):
+        return False
+    kept = [
+        item
+        for item in payload
+        if not (
+            isinstance(item, dict)
+            and str(item.get("esn") or "").strip().lower() == esn.lower()
+        )
+    ]
+    if len(kept) == len(payload):
+        return False
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        return False
+    return True
 
 
 def _load_chipper_robots(path: Path) -> list[RobotInfo]:
@@ -286,6 +318,28 @@ def create_app(
                 detail=f"robot '{info.esn}' has no SDK token (guid)",
             )
         return info
+
+    @app.delete("/api/robots/{esn}", response_model=RobotDisconnectResult)
+    def disconnect_robot(esn: str) -> RobotDisconnectResult:
+        candidate = esn.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", candidate):
+            raise HTTPException(
+                status_code=422,
+                detail="invalid robot ESN",
+            )
+        try:
+            chipper.delete_robot(candidate)
+        except ChipperError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            ) from exc
+        removed_registry = _remove_robot_from_registry(
+            settings.data_dir / "robots.json", candidate
+        )
+        logger.info(
+            "Disconnected robot esn=%s registry_removed=%s", candidate, removed_registry
+        )
+        return RobotDisconnectResult(esn=candidate)
 
     @app.post("/api/robots/connect")
     def connect_robot() -> dict[str, str]:

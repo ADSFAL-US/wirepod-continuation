@@ -2,6 +2,7 @@ package vars
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,6 +118,6 @@ func RemoveFromRInfo(esn string) {
 	rinfoMu.Lock()
 	defer rinfoMu.Unlock()
 	recurringInfo = slices.DeleteFunc(recurringInfo, func(r RecurringInfoStore) bool {
-		return r.ESN == esn
+		return strings.EqualFold(r.ESN, esn)
 	})
 }
