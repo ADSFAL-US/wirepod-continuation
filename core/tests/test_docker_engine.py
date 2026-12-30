@@ -193,6 +193,26 @@ def test_build_image_buildkit_cli_runs_buildx_and_parses_progress(tmp_path, monk
     assert sum(1 for event in events if event.layer_done) >= 1
 
 
+def test_build_image_buildkit_cli_prefers_dockerfile_buildkit(tmp_path, monkeypatch) -> None:
+    (tmp_path / "Dockerfile.buildkit").write_text("FROM scratch\n", encoding="utf-8")
+    captured: dict[str, Any] = {}
+
+    def fake_popen(command: list[str], **kwargs: Any) -> FakeBuildxProcess:
+        captured["command"] = command
+        return FakeBuildxProcess(["#1 [1/1] FROM scratch\n"])
+
+    monkeypatch.setattr("app.docker_engine.shutil.which", lambda _name: "docker")
+    monkeypatch.setattr("app.docker_engine.subprocess.Popen", fake_popen)
+    engine = DockerEngine(network_name="wirepod", use_buildkit=True)
+
+    engine.build_image_with_progress(tmp_path, "demo:latest", lambda _event: None)
+
+    command = captured["command"]
+    assert "-f" in command
+    assert command[command.index("-f") + 1] == "Dockerfile.buildkit"
+    assert command[-2:] == ["demo:latest", str(tmp_path)]
+
+
 def test_build_image_buildkit_cli_reports_failure(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("app.docker_engine.shutil.which", lambda _name: "docker")
     monkeypatch.setattr(
