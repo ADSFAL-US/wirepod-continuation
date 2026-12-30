@@ -12,7 +12,7 @@ PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 METHOD_ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
 
 HttpMethod = Literal["GET", "POST", "PUT", "DELETE", "PATCH"]
-OptionType = Literal["string", "number", "boolean", "select"]
+OptionType = Literal["string", "textarea", "number", "boolean", "select"]
 
 
 class ManifestError(Exception):
@@ -147,7 +147,7 @@ class OptionsManifest(BaseModel):
 
 
 def value_matches(field: OptionField, value: Any) -> bool:
-    if field.type == "string":
+    if field.type in ("string", "textarea"):
         return isinstance(value, str)
     if field.type == "number":
         return isinstance(value, (int, float)) and not isinstance(value, bool)

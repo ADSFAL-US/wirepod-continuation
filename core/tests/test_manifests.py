@@ -161,3 +161,32 @@ def test_invalid_directory_name_is_rejected(settings):
 
     with pytest.raises(ManifestError, match="name"):
         load_plugin_manifest(directory)
+
+
+def test_textarea_option_is_accepted(settings):
+    directory = settings.plugins_dir / "ssh"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text("{}", encoding="utf-8")
+    (directory / "options.json").write_text(
+        json.dumps(
+            {
+                "options": [
+                    {
+                        "key": "ssh_key",
+                        "label": "SSH key",
+                        "type": "textarea",
+                        "default": "",
+                        "secret": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = load_plugin_manifest(directory)
+
+    field = manifest.options.options[0]
+    assert field.type == "textarea"
+    assert field.secret is True
