@@ -54,7 +54,16 @@ func userIDForSession(session string) string {
 }
 
 func userOwnsBot(thing, userID string) bool {
-	return true
+	esn, err := vars.ESNFromThing(thing)
+	if err != nil {
+		return false
+	}
+	for _, robot := range vars.GetBotInfo().Robots {
+		if strings.EqualFold(robot.Esn, esn) {
+			return true
+		}
+	}
+	return false
 }
 
 func Thingifier(esn string) string {

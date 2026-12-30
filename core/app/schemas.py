@@ -94,6 +94,11 @@ class RobotConnectionInfo(BaseModel):
     guid: str
 
 
+class RobotDisconnectResult(BaseModel):
+    esn: str
+    disconnected: bool = True
+
+
 class BleConnectRequest(BaseModel):
     id: int
 
