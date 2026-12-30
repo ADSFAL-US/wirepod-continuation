@@ -11,6 +11,7 @@ services:
       CHIPPER_CONTROL_ADDR: "0.0.0.0:8080"
       CHIPPER_HTTP_ADDR: "0.0.0.0:8085"
       CHIPPER_EPOD_DIR: /app/epod
+      WIREPOD_SR_URL: http://wirepod-sr:8000
     ports:
       # Original wire-pod exposes the chipper TLS listener at 8084 for Vector 2.0.1 compatibility.
       - "8084:8084"
