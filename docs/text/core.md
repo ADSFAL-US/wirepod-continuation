@@ -58,7 +58,7 @@
 | `GET` | `/health` | Проверка живости ядра |
 | `GET` | `/api/robots` | Список роботов: реестр `data/robots.json` и известные chipper роботы из `data/chipper/jdocs/botSdkInfo.json` |
 | `GET` | `/api/robots/{esn}/connection` | Параметры SDK-подключения робота (`esn`, `ip`, `guid`) для плагинов вроде `wirepod-grpc-adapter`; `guid` берётся из `botSdkInfo.json`, при отсутствии — `global_guid` |
-| `GET` | `/api/system/metrics` | Загрузка CPU, памяти (включая swap, `wirepod_bytes`, `other_bytes`, `plugin_estimated_bytes`, `predicted_peak_bytes`) и список всех смонтированных файловых систем `disks` |
+| `GET` | `/api/system/metrics` | Загрузка CPU, памяти (включая swap, `wirepod_bytes`, `other_bytes`, `plugin_estimated_bytes`, `predicted_peak_bytes`) и список уникальных смонтированных файловых систем `disks`; `disk` — суммарное использование всех разделов |
 | `GET` | `/api/plugins` | Список плагинов: статус, методы, порты, зависимости, схема настроек, `resources` |
 | `GET` | `/api/plugins/{name}` | Информация о плагине |
 | `POST` | `/api/plugins` | Установка плагина: `{"url": "https://.../plugin.git"}` |

@@ -113,10 +113,11 @@ def test_disk_snapshot_lists_all_real_filesystems_without_duplicates(
         "tmpfs /run tmpfs rw 0 0\n"
         "/dev/sda1 / ext4 rw 0 0\n"
         "/dev/sda1 /app/data ext4 rw 0 0\n"
+        "/dev/sdc1 /app/plugins ext4 rw 0 0\n"
         "/dev/sdb1 /mnt/media ext4 rw 0 0\n",
         encoding="utf-8",
     )
-    devices = {"/": 1, "/app/data": 1, "/mnt/media": 2}
+    devices = {"/": 1, "/app/data": 1, "/app/plugins": 3, "/mnt/media": 2}
 
     def fake_stat(path: str) -> SimpleNamespace:
         return SimpleNamespace(st_dev=devices[path])
@@ -146,7 +147,11 @@ def test_disk_snapshot_lists_all_real_filesystems_without_duplicates(
     assert by_mount["/mnt/media"].device == "/dev/sdb1"
     assert by_mount["/mnt/media"].fstype == "ext4"
     assert by_mount["/mnt/media"].total_bytes == 500 * 1024**3
-    assert snapshot.disk.mountpoint == "/"
+    assert snapshot.disk.mountpoint == "all"
+    assert snapshot.disk.total_bytes == 600 * 1024**3
+    assert snapshot.disk.used_bytes == 300 * 1024**3
+    assert snapshot.disk.free_bytes == 300 * 1024**3
+    assert snapshot.disk.percent == 50.0
 
 
 def test_memory_snapshot_handles_missing_proc(tmp_path: Path) -> None:
