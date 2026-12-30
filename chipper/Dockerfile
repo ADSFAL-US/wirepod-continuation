@@ -10,7 +10,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 go build -ldflags "-s -w" -o /out/chipper ./cmd/chipper
+RUN CGO_ENABLED=0 go build -ldflags "-s -w" -o /out/chipper ./cmd/chipper \
+    && rm -rf /root/.cache/go-build
 
 FROM alpine:3.20
 
