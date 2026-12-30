@@ -4,6 +4,7 @@ import json
 import threading
 
 import pytest
+from app.build_progress import BuildLogEvent
 from app.plugins import (
     DependencyError,
     PinnedPluginError,
@@ -261,6 +262,14 @@ def test_bootstrap_prioritizes_wui_and_mdns(settings, engine):
     assert runs[2:] == ["alpha", "wirepod-agent-server", "zeta"]
 
 
+class FixedMonitor:
+    def __init__(self, available_mb: int) -> None:
+        self.available_bytes = available_mb * 1024 * 1024
+
+    def available_memory_bytes(self) -> int:
+        return self.available_bytes
+
+
 class GatedEngine(FakeEngine):
     def __init__(self) -> None:
         super().__init__()
@@ -286,3 +295,147 @@ def test_start_background_exposes_state_while_building(settings):
     engine.release_build.set()
     assert manager.wait_bootstrap(2)
     assert manager.state("alpha").status == PluginStatus.RUNNING
+
+
+class MemoryAwareEngine(FakeEngine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lock = threading.Lock()
+        self.started: list[str] = []
+        self.release: dict[str, threading.Event] = {}
+        self.active = 0
+        self.max_active = 0
+
+    def event_for(self, name: str) -> threading.Event:
+        return self.release.setdefault(name, threading.Event())
+
+    def build_image(self, context_dir, tag):
+        name = context_dir.name
+        event = self.event_for(name)
+        with self.lock:
+            self.started.append(name)
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        assert event.wait(5), f"build {name} was not released"
+        try:
+            super().build_image(context_dir, tag)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
+def _resources(build_mb: int, network_mb: int = 0, layers: int = 1) -> dict:
+    return {
+        "runtime": {"memory_mb": 64},
+        "build": {
+            "memory_mb": build_mb,
+            "network_mb": network_mb,
+            "layers": layers,
+        },
+    }
+
+
+def test_parallel_build_respects_memory_budget_and_reserve(settings):
+    for name, build_mb in (("alpha", 600), ("beta", 600), ("gamma", 300)):
+        write_plugin(
+            settings.plugins_dir,
+            name,
+            resources=_resources(build_mb),
+        )
+    engine = MemoryAwareEngine()
+    # 1500 MB available - 500 MB reserve = 1000 MB usable for parallel builds.
+    monitor = FixedMonitor(available_mb=1500)
+    manager = PluginManager(settings, engine, monitor=monitor)
+
+    manager.start_background()
+
+    def wait_started(*names: str) -> None:
+        deadline = threading.Event()
+        for _ in range(50):
+            with engine.lock:
+                if all(name in engine.started for name in names):
+                    return
+            deadline.wait(0.05)
+        raise AssertionError(f"expected builds to start: {names}, got {engine.started}")
+
+    wait_started("alpha", "gamma")
+    with engine.lock:
+        assert "beta" not in engine.started
+        assert engine.active == 2
+    engine.event_for("alpha").set()
+    wait_started("alpha", "beta", "gamma")
+    engine.event_for("beta").set()
+    engine.event_for("gamma").set()
+    assert manager.wait_bootstrap(5)
+    assert manager.state("alpha").status == PluginStatus.RUNNING
+    assert manager.state("beta").status == PluginStatus.RUNNING
+    assert manager.state("gamma").status == PluginStatus.RUNNING
+    assert engine.max_active == 2
+
+
+def test_single_build_over_budget_still_starts_to_avoid_deadlock(settings):
+    write_plugin(settings.plugins_dir, "huge", resources=_resources(2000))
+    engine = MemoryAwareEngine()
+    engine.event_for("huge").set()
+    manager = PluginManager(settings, engine, monitor=FixedMonitor(available_mb=600))
+
+    manager.bootstrap()
+
+    assert manager.state("huge").status == PluginStatus.RUNNING
+
+
+class ProgressEngine(FakeEngine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.progress_started = threading.Event()
+        self.release = threading.Event()
+
+    def build_image_with_progress(self, context_dir, tag, on_progress=None):
+        self.calls.append(("build", context_dir.name))
+        if on_progress is not None:
+            if context_dir.name == "slow":
+                on_progress(BuildLogEvent(bytes_delta=1024 * 1024, layer_done=True))
+                self.progress_started.set()
+                assert self.release.wait(5)
+            on_progress(BuildLogEvent(bytes_delta=2 * 1024 * 1024, layer_done=True))
+
+
+def test_build_progress_tracks_bytes_and_layers(settings):
+    write_plugin(
+        settings.plugins_dir,
+        "slow",
+        resources=_resources(build_mb=256, network_mb=3, layers=2),
+    )
+    engine = ProgressEngine()
+    manager = PluginManager(settings, engine, monitor=FixedMonitor(available_mb=10_000))
+    manager.discover()
+    results: list[Exception] = []
+
+    def run() -> None:
+        try:
+            manager.start_plugin("slow")
+        except Exception as exc:  # pragma: no cover - assertion helper
+            results.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert engine.progress_started.wait(2)
+    active = manager.build_progress("slow")
+    assert active is not None
+    assert active.active is True
+    assert active.bytes_total == 3 * 1024 * 1024
+    assert active.bytes_done == 1024 * 1024
+    assert active.bytes_left == 2 * 1024 * 1024
+    assert active.layers_total == 2
+    assert active.layers_done == 1
+    assert active.layers_left == 1
+    assert manager.reserved_build_memory_bytes() == 256 * 1024 * 1024
+    engine.release.set()
+    thread.join(5)
+    assert not results
+    finished = manager.build_progress("slow")
+    assert finished is not None
+    assert finished.active is False
+    assert finished.bytes_left == 0
+    assert finished.layers_left == 0
+    assert manager.reserved_build_memory_bytes() == 0

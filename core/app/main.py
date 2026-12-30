@@ -34,6 +34,7 @@ from .schemas import (
     BleOnboardRequest,
     BlePinRequest,
     BleWifiConnectRequest,
+    BulkUpdateStatus,
     DependenciesInfo,
     InstallRequest,
     LibraryPluginInfo,
@@ -48,11 +49,13 @@ from .schemas import (
     RobotConnectionInfo,
     RobotDisconnectResult,
     RobotInfo,
+    SystemMetrics,
     UpdateSettings,
     UpdateSettingsUpdate,
     UpdatesOverview,
     UpdateStatus,
 )
+from .system_metrics import SystemMonitor
 from .updater import (
     GitError,
     LibraryPluginNotFound,
@@ -108,6 +111,7 @@ def _build_plugin_info(manager: PluginManager, name: str) -> PluginInfo:
             PortInfo(container=port.container, host=port.host) for port in manifest.methods.ports
         ],
         options=list(manifest.options.options),
+        resources=manifest.resources,
     )
 
 
@@ -227,11 +231,13 @@ def create_app(
     installer: PluginInstaller | None = None,
     chipper_client: ChipperClient | None = None,
     updater: UpdateManager | None = None,
+    monitor: Any | None = None,
 ) -> FastAPI:
     configure_logging()
     settings = settings or Settings.from_env()
     engine = engine or DockerEngine(network_name=settings.network_name)
-    manager = manager or PluginManager(settings, engine)
+    monitor = monitor or SystemMonitor(disk_path=settings.data_dir)
+    manager = manager or PluginManager(settings, engine, monitor=monitor)
     options_store = OptionsStore(settings.data_dir)
     proxy = proxy or PluginProxy(settings)
     resolver = OptionResolver(proxy)
@@ -255,6 +261,7 @@ def create_app(
     app.state.proxy = proxy
     app.state.installer = installer
     app.state.updater = updater
+    app.state.monitor = monitor
 
     def require_plugin(name: str) -> None:
         if not manager.has_plugin(name):
@@ -280,6 +287,14 @@ def create_app(
     @app.get("/api/plugins", response_model=list[PluginInfo])
     def list_plugins() -> list[PluginInfo]:
         return [_build_plugin_info(manager, name) for name in manager.plugin_names()]
+
+    @app.get("/api/system/metrics", response_model=SystemMetrics)
+    def system_metrics() -> SystemMetrics:
+        return monitor.snapshot(
+            reserved_build_bytes=manager.reserved_build_memory_bytes(),
+            active_builds=manager.active_build_count(),
+            queued_builds=manager.queued_build_count(),
+        )
 
     @app.get("/api/robots", response_model=list[RobotInfo])
     def list_robots() -> list[RobotInfo]:
@@ -554,6 +569,14 @@ def create_app(
     @app.post("/api/updates/plugins/check", response_model=dict[str, UpdateStatus])
     def check_plugin_updates() -> dict[str, UpdateStatus]:
         return updater.check_plugins()
+
+    @app.post("/api/updates/plugins/update-all", response_model=BulkUpdateStatus)
+    def start_update_all_plugins() -> BulkUpdateStatus:
+        return updater.start_update_all()
+
+    @app.get("/api/updates/plugins/update-all/status", response_model=BulkUpdateStatus)
+    def update_all_plugins_status() -> BulkUpdateStatus:
+        return updater.update_all_status()
 
     @app.post("/api/plugins/{name}/update", response_model=UpdateStatus)
     def update_plugin(name: str) -> UpdateStatus:
