@@ -53,6 +53,37 @@ type srResult struct {
 	err    error
 }
 
+type chunkSource struct {
+	pending []byte
+	chunks  <-chan []byte
+	stop    <-chan struct{}
+	ctx     context.Context
+}
+
+func (s *chunkSource) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for len(s.pending) == 0 {
+		select {
+		case chunk, ok := <-s.chunks:
+			if !ok {
+				return 0, io.EOF
+			}
+			if len(chunk) > 0 {
+				s.pending = chunk
+			}
+		case <-s.stop:
+			return 0, io.EOF
+		case <-s.ctx.Done():
+			return 0, s.ctx.Err()
+		}
+	}
+	n := copy(p, s.pending)
+	s.pending = s.pending[n:]
+	return n, nil
+}
+
 func detectEncoding(first []byte) string {
 	if len(first) > 0 && first[0] == 0x4f {
 		return "opus"
@@ -94,16 +125,43 @@ func (p *Processor) bridgeAudio(
 	ctx, cancel := context.WithTimeout(ctx, bridgeTimeout)
 	defer cancel()
 
-	pr, pw := io.Pipe()
+	chunkCh := make(chan []byte)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	go func() {
+		select {
+		case chunkCh <- firstChunk:
+		case <-stopCh:
+			return
+		}
+		for {
+			chunk, err := recv()
+			if err != nil {
+				close(chunkCh)
+				return
+			}
+			if len(chunk) == 0 {
+				continue
+			}
+			select {
+			case chunkCh <- chunk:
+			case <-stopCh:
+				return
+			}
+		}
+	}()
+
 	resultCh := make(chan srResult, 1)
 	values := url.Values{}
 	values.Set("esn", device)
 	values.Set("encoding", encoding)
 	values.Set("wake_phrase", defaultWakeTag)
 	endpoint := p.srURL + "/intent_stream?" + values.Encode()
+	source := &chunkSource{chunks: chunkCh, stop: stopCh, ctx: ctx}
 
 	go func() {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, pr)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, source)
 		if err != nil {
 			resultCh <- srResult{err: err}
 			return
@@ -139,84 +197,19 @@ func (p *Processor) bridgeAudio(
 		resultCh <- srResult{status: parsed.Status, text: parsed.Text}
 	}()
 
-	chunkCh := make(chan []byte)
-	stopCh := make(chan struct{})
-	defer close(stopCh)
-	go func() {
-		select {
-		case chunkCh <- firstChunk:
-		case <-stopCh:
-			return
+	select {
+	case res := <-resultCh:
+		if res.err != nil {
+			return "", res.err
 		}
-		for {
-			chunk, err := recv()
-			if err != nil {
-				close(chunkCh)
-				return
-			}
-			if len(chunk) == 0 {
-				continue
-			}
-			select {
-			case chunkCh <- chunk:
-			case <-stopCh:
-				return
-			}
-		}
-	}()
-
-	for {
-		select {
-		case res := <-resultCh:
-			_ = pw.Close()
-			if res.err != nil {
-				return "", res.err
-			}
-			logger.Println(
-				"voice bridge: device=" + device +
-					" status=" + res.status +
-					" text=" + res.text,
-			)
-			return res.text, nil
-		case chunk, ok := <-chunkCh:
-			if !ok {
-				_ = pw.Close()
-				select {
-				case res := <-resultCh:
-					if res.err != nil {
-						return "", res.err
-					}
-					logger.Println(
-						"voice bridge: device=" + device +
-							" status=" + res.status +
-							" text=" + res.text,
-					)
-					return res.text, nil
-				case <-ctx.Done():
-					return "", ctx.Err()
-				}
-			}
-			if _, err := pw.Write(chunk); err != nil {
-				_ = pw.CloseWithError(err)
-				select {
-				case res := <-resultCh:
-					if res.err != nil {
-						return "", res.err
-					}
-					logger.Println(
-						"voice bridge: device=" + device +
-							" status=" + res.status +
-							" text=" + res.text,
-					)
-					return res.text, nil
-				case <-ctx.Done():
-					return "", ctx.Err()
-				}
-			}
-		case <-ctx.Done():
-			_ = pw.CloseWithError(ctx.Err())
-			return "", ctx.Err()
-		}
+		logger.Println(
+			"voice bridge: device=" + device +
+				" status=" + res.status +
+				" text=" + res.text,
+		)
+		return res.text, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
 }
 
