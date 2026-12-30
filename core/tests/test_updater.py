@@ -162,6 +162,10 @@ def test_check_core_reports_update_and_update_rebuilds(tmp_path: Path):
     assert engine.calls.index(("build", "chipper")) < engine.calls.index(
         ("replace", "chipper", settings.chipper_image)
     )
+    assert ("prune_images",) in engine.calls
+    assert engine.calls.index(("prune_images",)) > engine.calls.index(
+        ("replace", "chipper", settings.chipper_image)
+    )
     assert self_updater.replaced == [settings.core_image]
     assert updater.check_core().status == "up_to_date"
 
@@ -221,6 +225,7 @@ def test_update_core_does_not_replace_containers_when_chipper_build_fails(tmp_pa
     assert "chipper" in status.message
     assert ("build", "core") not in engine.calls
     assert not any(call[0] == "replace" for call in engine.calls)
+    assert not any(call[0] == "prune_images" for call in engine.calls)
     assert self_updater.replaced == []
 
 
@@ -240,7 +245,7 @@ def test_library_plugin_update_and_custom_single_repo_handling(tmp_path: Path):
     (plugin_dir / "methods.json").write_text('{"methods": []}', encoding="utf-8")
     (plugin_dir / "README.md").write_text("old readme\n", encoding="utf-8")
     push_change(tmp_path, remote, {"wirepod-demo/README.md": "new readme\n"})
-    updater, _engine, pm, _self_updater, _settings = make_update_manager(
+    updater, engine, pm, _self_updater, _settings = make_update_manager(
         tmp_path,
         plugins_dir=plugins_dir,
         library_url=remote.as_uri(),
@@ -249,13 +254,37 @@ def test_library_plugin_update_and_custom_single_repo_handling(tmp_path: Path):
     checked = updater.check_plugins()
     assert checked["wirepod-demo"].status == "available"
     assert "wirepod-other" not in checked
+    assert engine.calls == []
 
     updated = updater.update_plugin("wirepod-demo")
     assert updated.status == "updated"
     assert (plugin_dir / "README.md").read_text(encoding="utf-8") == "new readme\n"
     assert pm.restarted == ["wirepod-demo"]
     assert pm.reloads >= 1
+    assert engine.calls == [("prune_images",)]
     assert updater.check_plugins()["wirepod-demo"].status == "up_to_date"
+
+
+def test_plugin_update_succeeds_when_image_prune_fails(tmp_path: Path):
+    library_files = {"wirepod-demo/Dockerfile": "FROM scratch\n", "wirepod-demo/app.py": "v1"}
+    remote = make_bare_remote(tmp_path, "library", library_files)
+    plugins_dir = tmp_path / "plugins"
+    plugin_dir = plugins_dir / "wirepod-demo"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (plugin_dir / "app.py").write_text("v1", encoding="utf-8")
+    push_change(tmp_path, remote, {"wirepod-demo/app.py": "v2"})
+    updater, engine, _pm, _self_updater, _settings = make_update_manager(
+        tmp_path,
+        plugins_dir=plugins_dir,
+        library_url=remote.as_uri(),
+    )
+    engine.failing_prune = True
+
+    updated = updater.update_plugin("wirepod-demo")
+
+    assert updated.status == "updated"
+    assert engine.calls == [("prune_images",)]
 
 
 def test_library_plugin_conflict_and_reset(tmp_path: Path):

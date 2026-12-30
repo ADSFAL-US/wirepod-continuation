@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.docker_engine import DockerEngine
+import pytest
+from app.docker_engine import DockerEngine, DockerEngineError
 from app.manifests import RuntimeSpec
-from docker.errors import NotFound
+from docker.errors import DockerException, NotFound
 
 
 class FakeContainers:
@@ -18,9 +19,41 @@ class FakeContainers:
         self.run_kwargs = kwargs
 
 
+class FakeImages:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.prune_kwargs: dict[str, Any] | None = None
+
+    def prune(self, **kwargs: Any) -> None:
+        self.prune_kwargs = kwargs
+        if self.error is not None:
+            raise self.error
+
+
 class FakeClient:
     def __init__(self) -> None:
         self.containers = FakeContainers()
+        self.images = FakeImages()
+
+
+def test_prune_images_removes_dangling_images() -> None:
+    engine = DockerEngine(network_name="wirepod")
+    client = FakeClient()
+    engine._client = client  # noqa: SLF001
+
+    engine.prune_images()
+
+    assert client.images.prune_kwargs == {"filters": {"dangling": True}}
+
+
+def test_prune_images_wraps_docker_errors() -> None:
+    engine = DockerEngine(network_name="wirepod")
+    client = FakeClient()
+    client.images.error = DockerException("disk full")
+    engine._client = client  # noqa: SLF001
+
+    with pytest.raises(DockerEngineError, match="disk full"):
+        engine.prune_images()
 
 
 def test_run_container_mounts_persistent_cache_volume() -> None:

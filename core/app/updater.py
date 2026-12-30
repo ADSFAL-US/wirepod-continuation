@@ -672,6 +672,7 @@ class UpdateManager:
                         self.settings.chipper_image,
                     )
                     self._self_updater.replace(self.settings.core_image)
+                    self._prune_images()
                 except Exception as exc:
                     logger.exception("failed to rebuild core or chipper")
                     return self._store_core_state(
@@ -913,6 +914,12 @@ class UpdateManager:
             self._plugin_check_at = monotonic()
             return results
 
+    def _prune_images(self) -> None:
+        try:
+            self._engine.prune_images()
+        except Exception as exc:
+            logger.warning("failed to prune old images after update: %s", exc)
+
     def _restart_plugin(self, name: str) -> str | None:
         try:
             self._plugin_manager.reload()
@@ -920,6 +927,7 @@ class UpdateManager:
         except Exception as exc:
             logger.exception("failed to restart plugin %s after update", name)
             return str(exc)
+        self._prune_images()
         return None
 
     def update_plugin(self, name: str, *, force: bool = False) -> UpdateStatus:
