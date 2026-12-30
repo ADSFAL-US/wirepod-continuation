@@ -129,6 +129,30 @@ def test_dependencies_must_be_array_of_strings(settings):
         load_plugin_manifest(directory)
 
 
+def test_runtime_cache_defaults_to_enabled(settings):
+    directory = settings.plugins_dir / "cachetest"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text("{}", encoding="utf-8")
+
+    manifest = load_plugin_manifest(directory)
+
+    assert manifest.methods.runtime.cache is True
+
+
+def test_runtime_cache_can_be_disabled(settings):
+    directory = settings.plugins_dir / "nocache"
+    directory.mkdir(parents=True)
+    (directory / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (directory / "methods.json").write_text(
+        json.dumps({"methods": [], "runtime": {"cache": False}}), encoding="utf-8"
+    )
+
+    manifest = load_plugin_manifest(directory)
+
+    assert manifest.methods.runtime.cache is False
+
+
 def test_invalid_directory_name_is_rejected(settings):
     directory = settings.plugins_dir / "Bad Name"
     directory.mkdir(parents=True)

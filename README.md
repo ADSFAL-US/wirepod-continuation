@@ -86,6 +86,13 @@
 | **wirepod-lmstudio-provider** | Работа с LM Studio для agent-server                                      |
 | **wirepod-openrouter-provider** | Работа с OpenRouter для agent-server                                   |
 | **wirepod-deepseek-provider** | Работа с DeepSeek Platform для agent-server                              |
+| **wirepod-custom-hey-vector** | Серверный детект кодовой фразы (tiny Vosk, точное совпадение слов) через AudioFeed |
+| **wirepod-sr**                | Распознавание речи (Whisper / Vosk), VAD и передача текста в agent-server |
+| **wirepod-tts**               | Синтез речи Piper с post-FX под голос Vector и озвучка через steering-wheel |
+
+### Голосовой сценарий
+
+`wirepod-custom-hey-vector` слушает микрофон робота через `wirepod-grpc-adapter` (`AudioFeed`) и по кодовой фразе вызывает `wirepod-sr /listen`. `wirepod-sr` записывает реплику, распознаёт её Whisper/Vosk и отправляет текст в `wirepod-agent-server /voice_message`. Агент крутит цикл с tool calls (включая `take_photo` для vision-моделей), каждый свой текстовый ответ отправляет в `wirepod-tts /speak`; TTS применяет post-FX и пинает `wirepod-steering-wheel /speak`, который проигрывает PCM через `wirepod-grpc-adapter` на динамике Vector. Модели (Vosk, Whisper, голоса Piper) не скачиваются при установке — только после выбора в настройках и подтверждения (`confirm_model`), кешируются в Docker volume `wirepod-plugin-cache-<plugin>` (`/cache`).
 
 ---
 
