@@ -498,6 +498,85 @@ def test_update_all_plugins_reports_aggregate_network_and_layers(tmp_path: Path)
     assert updater.update_all_status().finished_at is not None
 
 
+def test_resolve_conflicts_queues_force_resets_for_all_targets(tmp_path: Path):
+    library_files = {
+        "wirepod-a/Dockerfile": "FROM scratch\n",
+        "wirepod-a/methods.json": '{"methods": []}',
+        "wirepod-a/app.py": "base-a",
+        "wirepod-b/Dockerfile": "FROM scratch\n",
+        "wirepod-b/methods.json": '{"methods": []}',
+        "wirepod-b/app.py": "base-b",
+    }
+    remote = make_bare_remote(tmp_path, "library", library_files)
+    plugins_dir = tmp_path / "plugins"
+    for name in ("wirepod-a", "wirepod-b"):
+        plugin_dir = plugins_dir / name
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        (plugin_dir / "methods.json").write_text('{"methods": []}', encoding="utf-8")
+        (plugin_dir / "app.py").write_text(f"local-0-{name[-1]}", encoding="utf-8")
+    updater, _engine, pm, _self_updater, _settings = make_update_manager(
+        tmp_path,
+        plugins_dir=plugins_dir,
+        library_url=remote.as_uri(),
+    )
+    assert updater.check_plugins()["wirepod-a"].status == "available"
+    for name in ("wirepod-a", "wirepod-b"):
+        (plugins_dir / name / "app.py").write_text(f"local-{name[-1]}", encoding="utf-8")
+    push_change(
+        tmp_path,
+        remote,
+        {"wirepod-a/app.py": "remote-a", "wirepod-b/app.py": "remote-b"},
+    )
+    updater._plugin_check_at -= 11
+    checked = updater.check_plugins()
+    assert checked["wirepod-a"].status == "conflict"
+    assert checked["wirepod-b"].status == "conflict"
+
+    started = updater.resolve_conflicts(["wirepod-b", "wirepod-a", "unknown"])
+
+    assert started.status in ("running", "done")
+    assert started.targets == ["wirepod-a", "wirepod-b"]
+    deadline = time.monotonic() + 10
+    status = updater.update_all_status()
+    while status.status == "running" and time.monotonic() < deadline:
+        time.sleep(0.02)
+        status = updater.update_all_status()
+
+    assert status.status == "done"
+    assert status.completed == 2
+    assert status.failed == 0
+    assert (plugins_dir / "wirepod-a" / "app.py").read_text(encoding="utf-8") == "remote-a"
+    assert (plugins_dir / "wirepod-b" / "app.py").read_text(encoding="utf-8") == "remote-b"
+    assert sorted(pm.restarted) == ["wirepod-a", "wirepod-b"]
+    assert updater.overview().conflicts == []
+
+
+def test_resolve_conflicts_can_reset_core_async(tmp_path: Path):
+    remote, repo = setup_core_repo(tmp_path)
+    (repo / "core" / "app" / "main.py").write_text("local edit\n", encoding="utf-8")
+    push_change(tmp_path, remote, {"core/app/main.py": "v2\n"})
+    updater, _engine, _pm, self_updater, settings = make_update_manager(
+        tmp_path, repo_dir=repo
+    )
+    assert updater.check_core().status == "available"
+    assert updater.update_core().status == "conflict"
+
+    started = updater.resolve_conflicts(["core"])
+    assert started.status in ("running", "done")
+    deadline = time.monotonic() + 10
+    status = updater.update_all_status()
+    while status.status == "running" and time.monotonic() < deadline:
+        time.sleep(0.02)
+        status = updater.update_all_status()
+
+    assert status.status == "done"
+    assert status.completed == 1
+    assert (repo / "core" / "app" / "main.py").read_text(encoding="utf-8") == "v2\n"
+    assert self_updater.replaced == [settings.core_image]
+    assert updater.overview().conflicts == []
+
+
 def test_update_settings_persist(tmp_path: Path):
     updater, *_rest = make_update_manager(tmp_path)
     assert updater.overview().settings.core_auto_update is True

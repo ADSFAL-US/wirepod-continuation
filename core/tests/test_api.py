@@ -352,6 +352,7 @@ class FakeUpdater:
         self.updated = []
         self.checked = False
         self.batch_started = False
+        self.resolved_targets = []
 
     def start_scheduler(self):
         pass
@@ -391,6 +392,14 @@ class FakeUpdater:
             layers_done=2,
         )
 
+    def resolve_conflicts(self, targets):
+        self.resolved_targets = list(targets)
+        return BulkUpdateStatus(
+            status="running",
+            total=len(targets),
+            targets=list(targets),
+        )
+
 
 def test_update_plugin_endpoint_calls_update_not_check(settings, engine):
     write_plugin(settings.plugins_dir, "demo")
@@ -420,6 +429,21 @@ def test_update_all_endpoints(settings, engine):
     assert status.json()["bytes_left"] == 0
     assert status.json()["layers_left"] == 0
     assert updater.batch_started is True
+
+
+def test_resolve_conflicts_endpoint_queues_selected_targets(settings, engine):
+    write_plugin(settings.plugins_dir, "demo")
+    updater = FakeUpdater()
+    with build_client(settings, engine, updater=updater) as client:
+        response = client.post(
+            "/api/updates/conflicts/resolve",
+            json={"targets": ["demo", "core"]},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "running"
+    assert response.json()["total"] == 2
+    assert updater.resolved_targets == ["demo", "core"]
 
 
 def test_plugin_info_exposes_resources(settings, engine):
