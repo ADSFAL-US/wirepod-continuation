@@ -35,6 +35,7 @@ from .schemas import (
     BleWifiConnectRequest,
     DependenciesInfo,
     InstallRequest,
+    LibraryPluginInfo,
     MethodCallResponse,
     MethodInfo,
     OptionResolution,
@@ -50,7 +51,12 @@ from .schemas import (
     UpdatesOverview,
     UpdateStatus,
 )
-from .updater import PluginUpdateNotFound, UpdateManager
+from .updater import (
+    GitError,
+    LibraryPluginNotFound,
+    PluginUpdateNotFound,
+    UpdateManager,
+)
 
 
 def configure_logging() -> None:
@@ -409,6 +415,62 @@ def create_app(
         logo = directory / "logo.png"
         if not logo.is_file():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="logo not found")
+        return FileResponse(logo, media_type="image/png")
+
+    @app.get("/api/library", response_model=list[LibraryPluginInfo])
+    def list_library() -> list[LibraryPluginInfo]:
+        try:
+            return updater.list_library_plugins()
+        except GitError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Не удалось получить библиотеку плагинов: {exc}",
+            ) from exc
+
+    @app.post("/api/library/{name}/install", response_model=PluginInfo)
+    def install_library_plugin(name: str) -> PluginInfo:
+        target = settings.plugins_dir / name
+        if manager.has_plugin(name) or target.exists():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"plugin '{name}' is already installed",
+            )
+        try:
+            source, commit, digest = updater.library_source(name)
+        except LibraryPluginNotFound as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"plugin '{name}' not found in base library",
+            ) from exc
+        except GitError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Не удалось получить библиотеку плагинов: {exc}",
+            ) from exc
+        try:
+            installer.install_directory(source, name)
+        except PluginInstallError as exc:
+            code = (
+                status.HTTP_409_CONFLICT
+                if "already installed" in str(exc)
+                else status.HTTP_400_BAD_REQUEST
+            )
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        updater.record_library_install(name, digest, commit)
+        manager.reload()
+        try:
+            manager.start_plugin(name)
+        except PluginError:
+            pass
+        return _build_plugin_info(manager, name)
+
+    @app.get("/api/library/{name}/logo")
+    def get_library_logo(name: str) -> FileResponse:
+        logo = updater.library_logo_path(name)
+        if logo is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="logo not found"
+            )
         return FileResponse(logo, media_type="image/png")
 
     @app.get("/api/updates", response_model=UpdatesOverview)
