@@ -194,6 +194,10 @@ class SystemMetrics(BaseModel):
     reserved_build_memory_bytes: int = 0
 
 
+class ConflictResolutionRequest(BaseModel):
+    targets: list[str] = Field(default_factory=list)
+
+
 class BulkUpdateStatus(BaseModel):
     status: str = "idle"
     total: int = 0

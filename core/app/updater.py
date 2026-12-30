@@ -86,6 +86,7 @@ class _BatchUpdate:
     finished: dict[str, bool] = field(default_factory=dict)
     failed: set[str] = field(default_factory=set)
     active: set[str] = field(default_factory=set)
+    force: bool = False
     current: str | None = None
     started_at: str | None = None
     finished_at: str | None = None
@@ -1214,6 +1215,39 @@ class UpdateManager:
             # Progress reporting must not break the batch updater.
             return None
 
+    def _start_batch_locked(
+        self,
+        targets: list[str],
+        *,
+        force: bool,
+        empty_message: str,
+    ) -> BulkUpdateStatus:
+        totals = {
+            name: (0, 0) if name == "core" else self._plugin_resource_totals(name)
+            for name in targets
+        }
+        now = self._now()
+        self._batch = _BatchUpdate(
+            status="running" if targets else "done",
+            targets=targets,
+            totals=totals,
+            force=force,
+            started_at=now,
+            finished_at=None if targets else now,
+            last_sample_at=monotonic(),
+            message="" if targets else empty_message,
+        )
+        if not targets:
+            return self._batch_status_locked()
+        thread = threading.Thread(
+            target=self._batch_update_worker,
+            args=(list(targets), force),
+            name="wirepod-plugin-update-all",
+            daemon=True,
+        )
+        thread.start()
+        return self._batch_status_locked()
+
     def start_update_all(self) -> BulkUpdateStatus:
         with self._batch_lock:
             if self._batch.status == "running":
@@ -1229,34 +1263,40 @@ class UpdateManager:
         with self._batch_lock:
             if self._batch.status == "running":
                 return self._batch_status_locked()
-            totals = {name: self._plugin_resource_totals(name) for name in targets}
-            now = self._now()
-            self._batch = _BatchUpdate(
-                status="running" if targets else "done",
-                targets=targets,
-                totals=totals,
-                started_at=now,
-                finished_at=None if targets else now,
-                last_sample_at=monotonic(),
-                message="" if targets else "Нет доступных обновлений",
+            return self._start_batch_locked(
+                targets, force=False, empty_message="Нет доступных обновлений"
             )
-            if not targets:
-                return self._batch_status_locked()
-            thread = threading.Thread(
-                target=self._batch_update_worker,
-                args=(list(targets),),
-                name="wirepod-plugin-update-all",
-                daemon=True,
-            )
-            thread.start()
-            return self._batch_status_locked()
 
-    def _batch_update_worker(self, targets: list[str]) -> None:
+    def resolve_conflicts(self, targets: list[str]) -> BulkUpdateStatus:
+        requested: list[str] = []
+        for raw in targets:
+            name = raw.strip()
+            if not name or name in requested:
+                continue
+            if name == "core":
+                requested.append(name)
+            elif PLUGIN_NAME_RE.match(name) and (self.settings.plugins_dir / name).is_dir():
+                requested.append(name)
+        ordered = sorted(name for name in requested if name != "core")
+        if "core" in requested:
+            ordered.append("core")
+        with self._batch_lock:
+            if self._batch.status == "running":
+                return BulkUpdateStatus(
+                    status="error",
+                    message="Уже выполняется другое массовое обновление",
+                )
+            return self._start_batch_locked(
+                ordered, force=True, empty_message="Нет конфликтов для сброса"
+            )
+
+    def _batch_update_worker(self, targets: list[str], force: bool = False) -> None:
+        plugin_targets = [name for name in targets if name != "core"]
         threads: list[threading.Thread] = []
-        for name in targets:
+        for name in plugin_targets:
             thread = threading.Thread(
                 target=self._batch_update_item,
-                args=(name,),
+                args=(name, force),
                 name=f"wirepod-plugin-update-{name}",
                 daemon=True,
             )
@@ -1264,6 +1304,24 @@ class UpdateManager:
             thread.start()
         for thread in threads:
             thread.join()
+        if "core" in targets:
+            with self._batch_lock:
+                self._batch.active.add("core")
+                self._batch.current = sorted(self._batch.active)[0]
+            ok = False
+            try:
+                result = self.update_core(force=True)
+                ok = result.status in ("updated", "up_to_date")
+            except Exception:
+                logger.exception("conflict reset failed for core")
+            with self._batch_lock:
+                self._batch.finished["core"] = ok
+                if not ok:
+                    self._batch.failed.add("core")
+                self._batch.active.discard("core")
+                self._batch.current = (
+                    sorted(self._batch.active)[0] if self._batch.active else None
+                )
         with self._batch_lock:
             self._batch.current = None
             self._batch.finished_at = self._now()
@@ -1274,15 +1332,15 @@ class UpdateManager:
                 )
             else:
                 self._batch.status = "done"
-                self._batch.message = "Все плагины обновлены"
+                self._batch.message = "Очередь обновления завершена"
 
-    def _batch_update_item(self, name: str) -> None:
+    def _batch_update_item(self, name: str, force: bool = False) -> None:
         with self._batch_lock:
             self._batch.active.add(name)
             self._batch.current = sorted(self._batch.active)[0]
         ok = False
         try:
-            result = self.update_plugin(name)
+            result = self.update_plugin(name, force=force)
             ok = result.status in ("updated", "up_to_date")
         except Exception:
             logger.exception("bulk update failed for plugin %s", name)

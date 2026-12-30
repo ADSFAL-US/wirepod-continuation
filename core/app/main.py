@@ -35,6 +35,7 @@ from .schemas import (
     BlePinRequest,
     BleWifiConnectRequest,
     BulkUpdateStatus,
+    ConflictResolutionRequest,
     DependenciesInfo,
     InstallRequest,
     LibraryPluginInfo,
@@ -577,6 +578,10 @@ def create_app(
     @app.get("/api/updates/plugins/update-all/status", response_model=BulkUpdateStatus)
     def update_all_plugins_status() -> BulkUpdateStatus:
         return updater.update_all_status()
+
+    @app.post("/api/updates/conflicts/resolve", response_model=BulkUpdateStatus)
+    def resolve_conflicts(body: ConflictResolutionRequest) -> BulkUpdateStatus:
+        return updater.resolve_conflicts(body.targets)
 
     @app.post("/api/plugins/{name}/update", response_model=UpdateStatus)
     def update_plugin(name: str) -> UpdateStatus:
