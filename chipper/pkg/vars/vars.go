@@ -435,7 +435,7 @@ func DeleteData(thing string) {
 	defer jdocsMu.Unlock()
 	var newdocs []botjdoc
 	for _, jdocentry := range botJdocs {
-		if jdocentry.Thing != thing {
+		if !strings.EqualFold(jdocentry.Thing, thing) {
 			newdocs = append(newdocs, jdocentry)
 		}
 	}
@@ -568,6 +568,55 @@ func IsVoskModelDownloaded(lang string) bool {
 	voskModelsMu.Lock()
 	defer voskModelsMu.Unlock()
 	return slices.Contains(downloadedVoskModels, lang)
+}
+
+// RemoveBot unpairs a robot from this server: it drops its jdocs, registry
+// entry and session cert so the robot must be onboarded again to reconnect.
+func RemoveBot(esn string) error {
+	esn = strings.TrimSpace(esn)
+	if esn == "" {
+		return fmt.Errorf("esn is required")
+	}
+	if esn == "." || esn == ".." || filepath.Base(esn) != esn || strings.ContainsAny(esn, `/\`) {
+		return fmt.Errorf("invalid esn")
+	}
+	DeleteData("vic:" + esn)
+	if err := UpdateBotInfo(func(b *RobotInfoStore) {
+		kept := make([]BotInfoRobot, 0, len(b.Robots))
+		for _, bot := range b.Robots {
+			if !strings.EqualFold(bot.Esn, esn) {
+				kept = append(kept, bot)
+			}
+		}
+		b.Robots = kept
+	}); err != nil {
+		return fmt.Errorf("failed to update bot info: %w", err)
+	}
+	if err := removeSessionCert(esn); err != nil {
+		return fmt.Errorf("failed to remove session cert: %w", err)
+	}
+	RemoveFromRInfo(esn)
+	ClearBotSeen(esn)
+	logger.Println("Deleted bot " + esn)
+	return nil
+}
+
+func removeSessionCert(esn string) error {
+	entries, err := os.ReadDir(SessionCertPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.EqualFold(entry.Name(), esn) {
+			if err := os.Remove(filepath.Join(SessionCertPath, entry.Name())); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // SetBotDisplayName sets (or, if name is empty, clears) the display name of a known bot.

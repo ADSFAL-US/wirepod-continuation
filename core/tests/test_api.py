@@ -7,12 +7,14 @@ import pytest
 from app.main import create_app
 from app.plugins import PluginManager
 from app.proxy import PluginProxy
-from app.schemas import UpdateStatus
-from conftest import BootstrapTestClient, write_plugin
+from app.schemas import BulkUpdateStatus, UpdateStatus
+from conftest import BootstrapTestClient, FakeEngine, write_plugin
 
 
-def build_client(settings, engine, handler=None, installer=None, updater=None):
-    manager = PluginManager(settings, engine)
+def build_client(
+    settings, engine, handler=None, installer=None, updater=None, monitor=None
+):
+    manager = PluginManager(settings, engine, monitor=monitor)
     transport = httpx.MockTransport(handler) if handler is not None else None
     proxy = PluginProxy(settings, transport=transport)
     app = create_app(
@@ -22,6 +24,7 @@ def build_client(settings, engine, handler=None, installer=None, updater=None):
         proxy=proxy,
         installer=installer,
         updater=updater,
+        monitor=monitor,
     )
     return BootstrapTestClient(app)
 
@@ -348,6 +351,8 @@ class FakeUpdater:
     def __init__(self):
         self.updated = []
         self.checked = False
+        self.batch_started = False
+        self.resolved_targets = []
 
     def start_scheduler(self):
         pass
@@ -363,6 +368,38 @@ class FakeUpdater:
         self.checked = True
         return {}
 
+    def start_update_all(self):
+        self.batch_started = True
+        return BulkUpdateStatus(
+            status="running",
+            total=1,
+            targets=["demo"],
+            bytes_total=100,
+            bytes_left=100,
+            layers_total=2,
+            layers_left=2,
+        )
+
+    def update_all_status(self):
+        return BulkUpdateStatus(
+            status="done",
+            total=1,
+            completed=1,
+            targets=["demo"],
+            bytes_total=100,
+            bytes_done=100,
+            layers_total=2,
+            layers_done=2,
+        )
+
+    def resolve_conflicts(self, targets):
+        self.resolved_targets = list(targets)
+        return BulkUpdateStatus(
+            status="running",
+            total=len(targets),
+            targets=list(targets),
+        )
+
 
 def test_update_plugin_endpoint_calls_update_not_check(settings, engine):
     write_plugin(settings.plugins_dir, "demo")
@@ -374,6 +411,175 @@ def test_update_plugin_endpoint_calls_update_not_check(settings, engine):
     assert response.json()["status"] == "updated"
     assert updater.updated == ["demo"]
     assert updater.checked is False
+
+
+def test_update_all_endpoints(settings, engine):
+    write_plugin(settings.plugins_dir, "demo")
+    updater = FakeUpdater()
+    with build_client(settings, engine, updater=updater) as client:
+        started = client.post("/api/updates/plugins/update-all")
+        status = client.get("/api/updates/plugins/update-all/status")
+
+    assert started.status_code == 200
+    assert started.json()["status"] == "running"
+    assert started.json()["layers_left"] == 2
+    assert status.status_code == 200
+    assert status.json()["status"] == "done"
+    assert status.json()["completed"] == 1
+    assert status.json()["bytes_left"] == 0
+    assert status.json()["layers_left"] == 0
+    assert updater.batch_started is True
+
+
+def test_resolve_conflicts_endpoint_queues_selected_targets(settings, engine):
+    write_plugin(settings.plugins_dir, "demo")
+    updater = FakeUpdater()
+    with build_client(settings, engine, updater=updater) as client:
+        response = client.post(
+            "/api/updates/conflicts/resolve",
+            json={"targets": ["demo", "core"]},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "running"
+    assert response.json()["total"] == 2
+    assert updater.resolved_targets == ["demo", "core"]
+
+
+def test_plugin_info_exposes_resources(settings, engine):
+    write_plugin(
+        settings.plugins_dir,
+        "demo",
+        resources={
+            "runtime": {"memory_mb": 128, "disk_mb": 256, "network_mb": 16},
+            "build": {"memory_mb": 512, "network_mb": 64, "layers": 4},
+        },
+    )
+    with build_client(settings, engine) as client:
+        response = client.get("/api/plugins/demo")
+
+    assert response.status_code == 200
+    resources = response.json()["resources"]
+    assert resources["runtime"]["memory_mb"] == 128
+    assert resources["build"]["network_mb"] == 64
+    assert resources["build"]["layers"] == 4
+
+
+class FakeMonitor:
+    def __init__(self, available_mb: int = 4096) -> None:
+        self.available_bytes = available_mb * 1024 * 1024
+        self.last_kwargs: dict = {}
+
+    def available_memory_bytes(self) -> int:
+        return self.available_bytes
+
+    def snapshot(
+        self,
+        *,
+        reserved_build_bytes=0,
+        active_builds=0,
+        queued_builds=0,
+        wirepod_memory_bytes=0,
+        plugin_memory_bytes=0,
+        plugin_estimates=None,
+    ):
+        from app.schemas import (
+            CpuMetrics,
+            DiskMetrics,
+            MemoryMetrics,
+            SystemMetrics,
+        )
+
+        self.last_kwargs = {
+            "wirepod_memory_bytes": wirepod_memory_bytes,
+            "plugin_memory_bytes": plugin_memory_bytes,
+            "plugin_estimates": dict(plugin_estimates or {}),
+        }
+        total = 8192 * 1024 * 1024
+        used = total - self.available_bytes
+        wirepod = min(used, max(0, wirepod_memory_bytes))
+        other = max(0, used - wirepod)
+        peak = min(total, used + reserved_build_bytes)
+        disk = DiskMetrics(
+            mountpoint="/",
+            device="/dev/sda1",
+            fstype="ext4",
+            total_bytes=100 * 1024**3,
+            used_bytes=40 * 1024**3,
+            free_bytes=60 * 1024**3,
+            percent=40.0,
+        )
+        return SystemMetrics(
+            cpu=CpuMetrics(percent=12.5, cores=4),
+            memory=MemoryMetrics(
+                total_bytes=total,
+                used_bytes=used,
+                available_bytes=self.available_bytes,
+                percent=round(used / total * 100, 1),
+                wirepod_bytes=wirepod,
+                other_bytes=other,
+                predicted_peak_bytes=peak,
+                predicted_peak_percent=round(peak / total * 100, 1),
+            ),
+            disk=disk,
+            disks=[disk],
+            active_builds=active_builds,
+            queued_builds=queued_builds,
+            reserved_build_memory_bytes=reserved_build_bytes,
+        )
+
+
+def test_system_metrics_endpoint_reports_cpu_memory_disk_and_peak(settings, engine):
+    monitor = FakeMonitor(available_mb=4096)
+    with build_client(settings, engine, monitor=monitor) as client:
+        response = client.get("/api/system/metrics")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["cpu"]["percent"] == 12.5
+    assert payload["memory"]["available_bytes"] == 4096 * 1024 * 1024
+    assert payload["memory"]["predicted_peak_bytes"] >= payload["memory"]["used_bytes"]
+    assert payload["disk"]["total_bytes"] == 100 * 1024**3
+    assert payload["disk"]["percent"] == 40.0
+
+
+class ContainerMemoryEngine(FakeEngine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen_names: list[str] = []
+
+    def containers_memory_usage(self, names: list[str]) -> dict[str, int]:
+        self.seen_names = list(names)
+        return {
+            "vectorpod-core": 100 * 1024 * 1024,
+            "chipper": 50 * 1024 * 1024,
+            "demo": 200 * 1024 * 1024,
+        }
+
+
+def test_system_metrics_endpoint_collects_container_and_plugin_estimates(
+    settings,
+) -> None:
+    engine = ContainerMemoryEngine()
+    monitor = FakeMonitor(available_mb=4096)
+    write_plugin(
+        settings.plugins_dir,
+        "demo",
+        resources={"runtime": {"memory_mb": 300}},
+    )
+    with build_client(settings, engine, monitor=monitor) as client:
+        response = client.get("/api/system/metrics")
+
+    assert response.status_code == 200
+    memory = response.json()["memory"]
+    assert memory["wirepod_bytes"] == 350 * 1024 * 1024
+    assert memory["other_bytes"] == memory["used_bytes"] - 350 * 1024 * 1024
+    assert monitor.last_kwargs == {
+        "wirepod_memory_bytes": 350 * 1024 * 1024,
+        "plugin_memory_bytes": 200 * 1024 * 1024,
+        "plugin_estimates": {"demo": 300 * 1024 * 1024},
+    }
+    assert set(engine.seen_names) == {"vectorpod-core", "chipper", "demo"}
 
 
 def test_plugin_readme_and_logo_endpoints(settings, engine):

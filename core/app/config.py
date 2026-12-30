@@ -22,6 +22,7 @@ DEFAULT_PLUGIN_LIBRARY_URL = (
 )
 DEFAULT_PLUGIN_LIBRARY_BRANCH = "main"
 DEFAULT_DOH_URL = "https://1.1.1.1/dns-query,https://8.8.8.8/resolve"
+DEFAULT_HOST_ROOT = Path("/host")
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,7 @@ class Settings:
     plugin_library_url: str = DEFAULT_PLUGIN_LIBRARY_URL
     plugin_library_branch: str = DEFAULT_PLUGIN_LIBRARY_BRANCH
     doh_url: str = DEFAULT_DOH_URL
+    host_root: Path = DEFAULT_HOST_ROOT
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -70,4 +72,5 @@ class Settings:
                 "WIREPOD_PLUGIN_LIBRARY_BRANCH", DEFAULT_PLUGIN_LIBRARY_BRANCH
             ),
             doh_url=os.environ.get("WIREPOD_DOH_URL", DEFAULT_DOH_URL),
+            host_root=Path(os.environ.get("WIREPOD_HOST_ROOT", str(DEFAULT_HOST_ROOT))),
         )

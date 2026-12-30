@@ -4,7 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from .manifests import OptionField
+from .manifests import OptionField, ResourcesManifest
 
 
 class MethodInfo(BaseModel):
@@ -36,6 +36,7 @@ class PluginInfo(BaseModel):
     methods: list[MethodInfo] = Field(default_factory=list)
     ports: list[PortInfo] = Field(default_factory=list)
     options: list[OptionField] = Field(default_factory=list)
+    resources: ResourcesManifest | None = None
 
 
 class OptionsResponse(BaseModel):
@@ -79,6 +80,7 @@ class LibraryPluginInfo(BaseModel):
     dependencies: list[str] = Field(default_factory=list)
     recommends: list[str] = Field(default_factory=list)
     commit: str | None = None
+    resources: ResourcesManifest | None = None
 
 
 class RobotInfo(BaseModel):
@@ -92,6 +94,11 @@ class RobotConnectionInfo(BaseModel):
     esn: str
     ip: str
     guid: str
+
+
+class RobotDisconnectResult(BaseModel):
+    esn: str
+    disconnected: bool = True
 
 
 class BleConnectRequest(BaseModel):
@@ -155,3 +162,70 @@ class UpdatesOverview(BaseModel):
     core: UpdateStatus = Field(default_factory=UpdateStatus)
     plugins: dict[str, UpdateStatus] = Field(default_factory=dict)
     conflicts: list[ConflictInfo] = Field(default_factory=list)
+
+
+class CpuMetrics(BaseModel):
+    percent: float = 0.0
+    cores: int = 1
+
+
+class MemoryMetrics(BaseModel):
+    total_bytes: int = 0
+    used_bytes: int = 0
+    available_bytes: int = 0
+    percent: float = 0.0
+    wirepod_bytes: int = 0
+    other_bytes: int = 0
+    plugin_estimated_bytes: int = 0
+    predicted_peak_bytes: int = 0
+    predicted_peak_percent: float = 0.0
+    swap_total_bytes: int = 0
+    swap_used_bytes: int = 0
+    swap_free_bytes: int = 0
+    swap_percent: float = 0.0
+
+
+class DiskMetrics(BaseModel):
+    mountpoint: str = ""
+    device: str = ""
+    fstype: str = ""
+    total_bytes: int = 0
+    used_bytes: int = 0
+    free_bytes: int = 0
+    percent: float = 0.0
+
+
+class SystemMetrics(BaseModel):
+    cpu: CpuMetrics = Field(default_factory=CpuMetrics)
+    memory: MemoryMetrics = Field(default_factory=MemoryMetrics)
+    disk: DiskMetrics = Field(default_factory=DiskMetrics)
+    disks: list[DiskMetrics] = Field(default_factory=list)
+    active_builds: int = 0
+    queued_builds: int = 0
+    reserved_build_memory_bytes: int = 0
+
+
+class ConflictResolutionRequest(BaseModel):
+    targets: list[str] = Field(default_factory=list)
+
+
+class BulkUpdateStatus(BaseModel):
+    status: str = "idle"
+    total: int = 0
+    completed: int = 0
+    failed: int = 0
+    current: str | None = None
+    targets: list[str] = Field(default_factory=list)
+    active_plugins: list[str] = Field(default_factory=list)
+    failed_plugins: list[str] = Field(default_factory=list)
+    bytes_total: int = 0
+    bytes_done: int = 0
+    bytes_left: int = 0
+    speed_mbps: float = 0.0
+    layers_total: int = 0
+    layers_done: int = 0
+    layers_left: int = 0
+    eta_seconds: float | None = None
+    message: str = ""
+    started_at: str | None = None
+    finished_at: str | None = None

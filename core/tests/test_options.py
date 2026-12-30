@@ -81,3 +81,29 @@ def test_corrupted_saved_file_falls_back_to_defaults(settings, manifest):
     path.write_text("{broken", encoding="utf-8")
 
     assert OptionsStore(settings.data_dir).get(manifest)["theme"] == "dark"
+
+
+def test_textarea_option_accepts_multiline_string(settings):
+    directory = write_plugin(
+        settings.plugins_dir,
+        "demo",
+        options=[
+            {
+                "key": "ssh_key",
+                "label": "SSH key",
+                "type": "textarea",
+                "default": "",
+                "secret": True,
+            }
+        ],
+    )
+    manifest = load_plugin_manifest(directory)
+    store = OptionsStore(settings.data_dir)
+    key = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
+
+    updated = store.update(manifest, {"ssh_key": key})
+
+    assert updated["ssh_key"] == key
+    assert OptionsStore(settings.data_dir).get(manifest)["ssh_key"] == key
+    with pytest.raises(ValueError):
+        store.update(manifest, {"ssh_key": 123})

@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
+from .build_progress import BuildProgressSnapshot, BuildProgressTracker
 from .config import Settings
 from .docker_engine import ContainerEngine
 from .manifests import ManifestError, PluginManifest, load_plugin_manifest
+from .system_metrics import SystemMonitor
 
 logger = logging.getLogger(__name__)
 
 BOOTSTRAP_PRIORITY = ("wirepod-wui", "wirepod-mdns")
+BUILD_MEMORY_RESERVE_BYTES = 500 * 1024 * 1024
 
 
 class PluginStatus(StrEnum):
@@ -55,13 +60,28 @@ class DependencyReport:
 
 
 class PluginManager:
-    def __init__(self, settings: Settings, engine: ContainerEngine) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        engine: ContainerEngine,
+        *,
+        monitor: Any | None = None,
+    ) -> None:
         self.settings = settings
         self.engine = engine
+        self._monitor = monitor or SystemMonitor(
+            disk_path=settings.data_dir,
+            host_root=settings.host_root,
+        )
         self._lock = threading.RLock()
-        self._lifecycle_lock = threading.RLock()
+        self._lifecycle_locks: dict[str, threading.RLock] = {}
         self._manifests: dict[str, PluginManifest] = {}
         self._states: dict[str, PluginState] = {}
+        self._build_progress: dict[str, BuildProgressTracker] = {}
+        self._last_build_progress: dict[str, BuildProgressSnapshot] = {}
+        self._build_condition = threading.Condition()
+        self._active_build_slots: dict[str, int] = {}
+        self._waiting_builds: set[str] = set()
         self._network_error: str | None = None
         self._bootstrap_thread: threading.Thread | None = None
         self._bootstrap_done = threading.Event()
@@ -91,6 +111,22 @@ class PluginManager:
 
     def reload(self) -> None:
         self.discover()
+
+    def reload_plugin(self, name: str) -> None:
+        directory = self.settings.plugins_dir / name
+        with self._lock:
+            if not directory.is_dir():
+                self._manifests.pop(name, None)
+                self._states[name] = PluginState(PluginStatus.ERROR, "plugin directory removed")
+                return
+            try:
+                manifest = load_plugin_manifest(directory)
+            except ManifestError as exc:
+                self._manifests.pop(name, None)
+                self._states[name] = PluginState(PluginStatus.ERROR, f"invalid manifest: {exc}")
+                return
+            self._manifests[name] = manifest
+            self._states.setdefault(name, PluginState())
 
     def plugin_names(self) -> list[str]:
         with self._lock:
@@ -174,16 +210,155 @@ class PluginManager:
     def _start_all(self) -> None:
         order = self._topological_order()
         logger.info("starting plugins in priority order: %s", ", ".join(order) or "none")
-        for name in order:
-            try:
-                with self._lifecycle_lock:
+        pending = list(order)
+        active: set[str] = set()
+        completions: queue.Queue[str] = queue.Queue()
+
+        def launch(name: str) -> None:
+            active.add(name)
+
+            def worker() -> None:
+                try:
                     self._start(name, rebuild=False, visiting=set())
-            except Exception as exc:
-                logger.error("failed to start plugin %s: %s", name, exc)
+                except Exception as exc:
+                    logger.error("failed to start plugin %s: %s", name, exc)
+                finally:
+                    completions.put(name)
+
+            thread = threading.Thread(
+                target=worker,
+                name=f"wirepod-plugin-build-{name}",
+                daemon=True,
+            )
+            thread.start()
+
+        while pending or active:
+            launched = False
+            index = 0
+            while index < len(pending):
+                name = pending[index]
+                manifest = self._manifests.get(name)
+                dependencies = manifest.dependencies if manifest is not None else []
+                waiting_for_dependency = any(
+                    dep in active or dep in pending
+                    for dep in dependencies
+                    if dep in self._manifests
+                )
+                if waiting_for_dependency:
+                    index += 1
+                    continue
+                _memory_bytes, known = self._build_memory_plan(manifest)
+                if not known and active:
+                    index += 1
+                    continue
+                pending.pop(index)
+                launch(name)
+                launched = True
+                if not known:
+                    # Unknown resource estimates are built sequentially to keep
+                    # deterministic order and avoid guessing memory usage.
+                    break
+            if not active and pending:
+                # Only unresolved dependency cycles reach this branch; launch one
+                # plugin so the regular cycle detection marks it as errored.
+                fallback = pending.pop(0)
+                launch(fallback)
+                launched = True
+            if active and not launched:
+                try:
+                    finished = completions.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                active.discard(finished)
+            while not completions.empty():
+                try:
+                    finished = completions.get_nowait()
+                except queue.Empty:
+                    break
+                active.discard(finished)
         logger.info("plugin bootstrap finished")
 
+    def _lifecycle_lock_for(self, name: str) -> threading.RLock:
+        with self._lock:
+            lock = self._lifecycle_locks.get(name)
+            if lock is None:
+                lock = threading.RLock()
+                self._lifecycle_locks[name] = lock
+            return lock
+
+    def _available_memory_bytes(self) -> int:
+        checker = getattr(self._monitor, "available_memory_bytes", None)
+        if not callable(checker):
+            return 0
+        try:
+            return max(0, int(checker()))
+        except Exception:
+            # The metrics provider must never break plugin startup.
+            return 0
+
+    @staticmethod
+    def _build_memory_plan(manifest: PluginManifest | None) -> tuple[int, bool]:
+        resources = manifest.resources if manifest is not None else None
+        if resources is None or resources.build.memory_mb <= 0:
+            return 0, False
+        return resources.build_memory_bytes(), True
+
+    @staticmethod
+    def _fits_memory_budget(available: int, reserved: int, needed: int) -> bool:
+        return available - reserved - needed >= BUILD_MEMORY_RESERVE_BYTES
+
+    def build_progress(self, name: str) -> BuildProgressSnapshot | None:
+        with self._lock:
+            tracker = self._build_progress.get(name)
+            if tracker is not None:
+                return tracker.snapshot()
+            return self._last_build_progress.get(name)
+
+    def active_builds(self) -> list[BuildProgressSnapshot]:
+        with self._lock:
+            trackers = list(self._build_progress.values())
+        return [tracker.snapshot() for tracker in trackers]
+
+    def reserved_build_memory_bytes(self) -> int:
+        with self._build_condition:
+            return sum(self._active_build_slots.values())
+
+    def active_build_count(self) -> int:
+        with self._build_condition:
+            return len(self._active_build_slots)
+
+    def queued_build_count(self) -> int:
+        with self._build_condition:
+            return len(self._waiting_builds)
+
+    def _acquire_build_slot(self, name: str, memory_bytes: int, known: bool) -> None:
+        with self._build_condition:
+            self._waiting_builds.add(name)
+            try:
+                while self._active_build_slots:
+                    if not known:
+                        self._build_condition.wait(timeout=0.2)
+                        continue
+                    available = self._available_memory_bytes()
+                    if available <= 0:
+                        self._build_condition.wait(timeout=0.2)
+                        continue
+                    reserved = sum(self._active_build_slots.values())
+                    if self._fits_memory_budget(available, reserved, memory_bytes):
+                        break
+                    self._build_condition.wait(timeout=0.2)
+                self._active_build_slots[name] = memory_bytes if known else 0
+            finally:
+                self._waiting_builds.discard(name)
+            self._build_condition.notify_all()
+
+    def _release_build_slot(self, name: str) -> None:
+        with self._build_condition:
+            self._active_build_slots.pop(name, None)
+            self._build_condition.notify_all()
+
     def start_plugin(self, name: str, *, rebuild: bool = False) -> None:
-        with self._lifecycle_lock:
+        with self._lifecycle_lock_for(name):
             try:
                 self._start(name, rebuild=rebuild, visiting=set())
             except PluginError as exc:
@@ -194,7 +369,7 @@ class PluginManager:
                 raise
 
     def stop_plugin(self, name: str) -> None:
-        with self._lifecycle_lock:
+        with self._lifecycle_lock_for(name):
             manifest = self.get_manifest(name)
             if manifest.methods.pinned:
                 raise PinnedPluginError(
@@ -208,7 +383,7 @@ class PluginManager:
             self._set_state_locked(name, PluginStatus.STOPPED)
 
     def restart_plugin(self, name: str) -> None:
-        with self._lifecycle_lock:
+        with self._lifecycle_lock_for(name):
             self.get_manifest(name)
             try:
                 self.engine.stop_container(name)
@@ -253,7 +428,7 @@ class PluginManager:
         self._set_state_locked(name, PluginStatus.BUILDING)
         logger.info("building image for plugin %s", name)
         try:
-            self.engine.build_image(manifest.directory, tag)
+            self._build_image(manifest, tag)
             self._set_state_locked(name, PluginStatus.STARTING)
             logger.info("starting plugin %s", name)
             ports = {port.container: port.host for port in manifest.methods.ports}
@@ -276,6 +451,41 @@ class PluginManager:
             raise PluginError(f"failed to start {name}: {exc}") from exc
         self._set_state_locked(name, PluginStatus.RUNNING)
         logger.info("plugin %s is running", name)
+
+    def _build_image(self, manifest: PluginManifest, tag: str) -> None:
+        resources = manifest.resources
+        bytes_total = resources.download_bytes() if resources is not None else 0
+        layers_total = resources.build.layers if resources is not None else 0
+        memory_bytes, known = self._build_memory_plan(manifest)
+        self._acquire_build_slot(
+            manifest.name,
+            memory_bytes if known else 0,
+            known,
+        )
+        tracker = BuildProgressTracker(
+            manifest.name,
+            bytes_total=bytes_total,
+            layers_total=layers_total,
+        )
+        with self._lock:
+            self._build_progress[manifest.name] = tracker
+        succeeded = False
+        try:
+            progress_builder = getattr(self.engine, "build_image_with_progress", None)
+            if callable(progress_builder):
+                progress_builder(manifest.directory, tag, tracker.apply)
+            else:
+                self.engine.build_image(manifest.directory, tag)
+            tracker.mark_complete()
+            succeeded = True
+        finally:
+            if not succeeded:
+                tracker.mark_failed()
+            snapshot = tracker.snapshot()
+            with self._lock:
+                self._build_progress.pop(manifest.name, None)
+                self._last_build_progress[manifest.name] = snapshot
+            self._release_build_slot(manifest.name)
 
     def _require_manifest_locked(self, name: str) -> PluginManifest:
         manifest = self._manifests.get(name)

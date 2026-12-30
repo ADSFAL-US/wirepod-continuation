@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from time import monotonic
@@ -21,6 +21,7 @@ from .docker_engine import ContainerEngine
 from .doh import DohResolver
 from .manifests import PLUGIN_NAME_RE, ManifestError, load_plugin_manifest
 from .schemas import (
+    BulkUpdateStatus,
     ConflictInfo,
     LibraryPluginInfo,
     UpdateSettings,
@@ -77,6 +78,24 @@ class _State:
     baselines: dict[str, str]
 
 
+@dataclass
+class _BatchUpdate:
+    status: str = "idle"
+    targets: list[str] = field(default_factory=list)
+    totals: dict[str, tuple[int, int]] = field(default_factory=dict)
+    finished: dict[str, bool] = field(default_factory=dict)
+    failed: set[str] = field(default_factory=set)
+    active: set[str] = field(default_factory=set)
+    force: bool = False
+    current: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    last_bytes_done: int = 0
+    last_sample_at: float = 0.0
+    speed_mbps: float = 0.0
+    message: str = ""
+
+
 class UpdateManager:
     def __init__(
         self,
@@ -96,6 +115,10 @@ class UpdateManager:
         self._git_binary = git_binary
         self._lock = threading.RLock()
         self._op_lock = threading.RLock()
+        self._library_lock = threading.RLock()
+        self._plugin_update_locks: dict[str, threading.RLock] = {}
+        self._batch_lock = threading.RLock()
+        self._batch = _BatchUpdate()
         self._scheduler: NightlyScheduler | None = None
         self._state_path = settings.data_dir / "updates.json"
         self._state = self._load_state()
@@ -387,6 +410,10 @@ class UpdateManager:
         return local, remote, upstream
 
     def _library_cache(self) -> tuple[Path, str]:
+        with self._library_lock:
+            return self._library_cache_locked()
+
+    def _library_cache_locked(self) -> tuple[Path, str]:
         cache = self.settings.data_dir / "update_cache" / "base-plugins"
         branch = self._target_library_branch()
         if not self._is_git_repo(cache):
@@ -441,6 +468,7 @@ class UpdateManager:
                         dependencies=manifest.dependencies,
                         recommends=manifest.recommends,
                         commit=commit or None,
+                        resources=manifest.resources,
                     )
                 )
             return plugins
@@ -920,9 +948,21 @@ class UpdateManager:
         except Exception as exc:
             logger.warning("failed to prune old images after update: %s", exc)
 
+    def _plugin_update_lock(self, name: str) -> threading.RLock:
+        with self._lock:
+            lock = self._plugin_update_locks.get(name)
+            if lock is None:
+                lock = threading.RLock()
+                self._plugin_update_locks[name] = lock
+            return lock
+
     def _restart_plugin(self, name: str) -> str | None:
         try:
-            self._plugin_manager.reload()
+            reload_plugin = getattr(self._plugin_manager, "reload_plugin", None)
+            if callable(reload_plugin):
+                reload_plugin(name)
+            else:
+                self._plugin_manager.reload()
             self._plugin_manager.restart_plugin(name)
         except Exception as exc:
             logger.exception("failed to restart plugin %s after update", name)
@@ -931,8 +971,9 @@ class UpdateManager:
         return None
 
     def update_plugin(self, name: str, *, force: bool = False) -> UpdateStatus:
-        with self._op_lock:
-            self._plugin_check_at = 0.0
+        with self._plugin_update_lock(name):
+            with self._lock:
+                self._plugin_check_at = 0.0
             plugin_dir = self.settings.plugins_dir / name
             if not plugin_dir.is_dir():
                 raise PluginUpdateNotFound(name)
@@ -1151,6 +1192,238 @@ class UpdateManager:
 
     def reset_plugin(self, name: str) -> UpdateStatus:
         return self.update_plugin(name, force=True)
+
+    # --- bulk plugin updates -------------------------------------------------
+
+    def _plugin_resource_totals(self, name: str) -> tuple[int, int]:
+        try:
+            manifest = load_plugin_manifest(self.settings.plugins_dir / name)
+        except ManifestError:
+            return 0, 0
+        resources = manifest.resources
+        if resources is None:
+            return 0, 0
+        return resources.download_bytes(), resources.build.layers
+
+    def _build_progress_for(self, name: str) -> Any | None:
+        getter = getattr(self._plugin_manager, "build_progress", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(name)
+        except Exception:
+            # Progress reporting must not break the batch updater.
+            return None
+
+    def _start_batch_locked(
+        self,
+        targets: list[str],
+        *,
+        force: bool,
+        empty_message: str,
+    ) -> BulkUpdateStatus:
+        totals = {
+            name: (0, 0) if name == "core" else self._plugin_resource_totals(name)
+            for name in targets
+        }
+        now = self._now()
+        self._batch = _BatchUpdate(
+            status="running" if targets else "done",
+            targets=targets,
+            totals=totals,
+            force=force,
+            started_at=now,
+            finished_at=None if targets else now,
+            last_sample_at=monotonic(),
+            message="" if targets else empty_message,
+        )
+        if not targets:
+            return self._batch_status_locked()
+        thread = threading.Thread(
+            target=self._batch_update_worker,
+            args=(list(targets), force),
+            name="wirepod-plugin-update-all",
+            daemon=True,
+        )
+        thread.start()
+        return self._batch_status_locked()
+
+    def start_update_all(self) -> BulkUpdateStatus:
+        with self._batch_lock:
+            if self._batch.status == "running":
+                return self._batch_status_locked()
+        try:
+            checked = self.check_plugins()
+        except Exception as exc:
+            logger.warning("cannot check plugins before bulk update: %s", exc)
+            checked = {}
+        targets = sorted(
+            name for name, status in checked.items() if status.status == "available"
+        )
+        with self._batch_lock:
+            if self._batch.status == "running":
+                return self._batch_status_locked()
+            return self._start_batch_locked(
+                targets, force=False, empty_message="Нет доступных обновлений"
+            )
+
+    def resolve_conflicts(self, targets: list[str]) -> BulkUpdateStatus:
+        requested: list[str] = []
+        for raw in targets:
+            name = raw.strip()
+            if not name or name in requested:
+                continue
+            if name == "core":
+                requested.append(name)
+            elif PLUGIN_NAME_RE.match(name) and (self.settings.plugins_dir / name).is_dir():
+                requested.append(name)
+        ordered = sorted(name for name in requested if name != "core")
+        if "core" in requested:
+            ordered.append("core")
+        with self._batch_lock:
+            if self._batch.status == "running":
+                return BulkUpdateStatus(
+                    status="error",
+                    message="Уже выполняется другое массовое обновление",
+                )
+            return self._start_batch_locked(
+                ordered, force=True, empty_message="Нет конфликтов для сброса"
+            )
+
+    def _batch_update_worker(self, targets: list[str], force: bool = False) -> None:
+        plugin_targets = [name for name in targets if name != "core"]
+        threads: list[threading.Thread] = []
+        for name in plugin_targets:
+            thread = threading.Thread(
+                target=self._batch_update_item,
+                args=(name, force),
+                name=f"wirepod-plugin-update-{name}",
+                daemon=True,
+            )
+            threads.append(thread)
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if "core" in targets:
+            with self._batch_lock:
+                self._batch.active.add("core")
+                self._batch.current = sorted(self._batch.active)[0]
+            ok = False
+            try:
+                result = self.update_core(force=True)
+                ok = result.status in ("updated", "up_to_date")
+            except Exception:
+                logger.exception("conflict reset failed for core")
+            with self._batch_lock:
+                self._batch.finished["core"] = ok
+                if not ok:
+                    self._batch.failed.add("core")
+                self._batch.active.discard("core")
+                self._batch.current = (
+                    sorted(self._batch.active)[0] if self._batch.active else None
+                )
+        with self._batch_lock:
+            self._batch.current = None
+            self._batch.finished_at = self._now()
+            if self._batch.failed:
+                self._batch.status = "error"
+                self._batch.message = (
+                    "Не удалось обновить: " + ", ".join(sorted(self._batch.failed))
+                )
+            else:
+                self._batch.status = "done"
+                self._batch.message = "Очередь обновления завершена"
+
+    def _batch_update_item(self, name: str, force: bool = False) -> None:
+        with self._batch_lock:
+            self._batch.active.add(name)
+            self._batch.current = sorted(self._batch.active)[0]
+        ok = False
+        try:
+            result = self.update_plugin(name, force=force)
+            ok = result.status in ("updated", "up_to_date")
+        except Exception:
+            logger.exception("bulk update failed for plugin %s", name)
+        totals = self._plugin_resource_totals(name)
+        with self._batch_lock:
+            self._batch.finished[name] = ok
+            if not ok:
+                self._batch.failed.add(name)
+            if totals != (0, 0) or self._batch.totals.get(name, (0, 0)) == (0, 0):
+                self._batch.totals[name] = totals
+            self._batch.active.discard(name)
+            self._batch.current = sorted(self._batch.active)[0] if self._batch.active else None
+
+    def update_all_status(self) -> BulkUpdateStatus:
+        with self._batch_lock:
+            return self._batch_status_locked()
+
+    def _batch_status_locked(self) -> BulkUpdateStatus:
+        batch = self._batch
+        bytes_total = 0
+        layers_total = 0
+        bytes_done = 0
+        layers_done = 0
+        active_plugins = sorted(batch.active)
+        for name in batch.targets:
+            total_bytes, total_layers = batch.totals.get(name, (0, 0))
+            bytes_total += total_bytes
+            layers_total += total_layers
+            if name in batch.finished or name in batch.failed:
+                bytes_done += total_bytes
+                layers_done += total_layers
+            elif name in batch.active:
+                progress = self._build_progress_for(name)
+                if progress is not None and getattr(progress, "active", False):
+                    bytes_done += min(total_bytes, max(0, int(progress.bytes_done)))
+                    layers_done += min(total_layers, max(0, int(progress.layers_done)))
+        bytes_done = min(bytes_total, bytes_done)
+        layers_done = min(layers_total, layers_done)
+        bytes_left = max(0, bytes_total - bytes_done)
+        layers_left = max(0, layers_total - layers_done)
+        running = batch.status == "running"
+        speed = 0.0
+        if running:
+            now = monotonic()
+            if now - batch.last_sample_at >= 0.05:
+                elapsed = now - batch.last_sample_at
+                delta = max(0, bytes_done - batch.last_bytes_done)
+                instant = delta / elapsed / (1024 * 1024)
+                if batch.speed_mbps > 0:
+                    speed = round(batch.speed_mbps * 0.5 + instant * 0.5, 3)
+                else:
+                    speed = round(instant, 3)
+                batch.speed_mbps = speed
+            else:
+                speed = batch.speed_mbps
+            batch.last_sample_at = now
+            batch.last_bytes_done = bytes_done
+        eta_seconds = None
+        if running and speed > 0 and bytes_left > 0:
+            eta_seconds = round(bytes_left / (speed * 1024 * 1024), 1)
+        completed = sum(1 for ok in batch.finished.values() if ok)
+        failed = len(batch.failed)
+        return BulkUpdateStatus(
+            status=batch.status,
+            total=len(batch.targets),
+            completed=completed,
+            failed=failed,
+            current=batch.current,
+            targets=list(batch.targets),
+            active_plugins=active_plugins,
+            failed_plugins=sorted(batch.failed),
+            bytes_total=bytes_total,
+            bytes_done=bytes_done,
+            bytes_left=bytes_left,
+            speed_mbps=round(speed, 3),
+            layers_total=layers_total,
+            layers_done=layers_done,
+            layers_left=layers_left,
+            eta_seconds=eta_seconds,
+            message=batch.message,
+            started_at=batch.started_at,
+            finished_at=batch.finished_at,
+        )
 
     # --- scheduled auto update ----------------------------------------------
 

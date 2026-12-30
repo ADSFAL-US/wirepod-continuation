@@ -135,6 +135,17 @@ func serveHTTP(l net.Listener) error {
 func startControlServer() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api-ble/", botsetup.BluetoothSetupAPI)
+	mux.HandleFunc("/api-robots/delete", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "must use POST", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := vars.RemoveBot(r.FormValue("esn")); err != nil {
+			fmt.Fprint(w, "error: "+err.Error())
+			return
+		}
+		fmt.Fprint(w, "success")
+	})
 	mux.HandleFunc("/api-ble/network-status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(vars.GetRobotContact())
@@ -199,7 +210,7 @@ func main() {
 	}
 
 	mux := cmux.New(listener)
-	proc := &processor.Processor{}
+	proc := processor.New()
 	grpcServer := newGRPCServer(proc)
 
 	go func() {

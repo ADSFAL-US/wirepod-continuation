@@ -2,6 +2,7 @@ services:
   chipper:
     build:
       context: ./chipper
+      dockerfile: Dockerfile.buildkit
     image: wirepod/chipper:local
     container_name: chipper
     restart: unless-stopped
@@ -11,6 +12,7 @@ services:
       CHIPPER_CONTROL_ADDR: "0.0.0.0:8080"
       CHIPPER_HTTP_ADDR: "0.0.0.0:8085"
       CHIPPER_EPOD_DIR: /app/epod
+      WIREPOD_SR_URL: http://wirepod-sr:8000
     ports:
       # Original wire-pod exposes the chipper TLS listener at 8084 for Vector 2.0.1 compatibility.
       - "8084:8084"
@@ -45,10 +47,13 @@ services:
       WIREPOD_PLUGIN_LIBRARY_URL: https://github.com/ADSFAL-US/wirepod-continuation-base-plugins-library.git
       WIREPOD_PLUGIN_LIBRARY_BRANCH: main
       WIREPOD_DOH_URL: https://1.1.1.1/dns-query,https://8.8.8.8/resolve
+      WIREPOD_DOCKER_BUILDKIT: "1"
+      WIREPOD_HOST_ROOT: /host
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - /:/host:ro
       - ./:/repo
       - ./plugins:/app/plugins
       - ./data:/app/data

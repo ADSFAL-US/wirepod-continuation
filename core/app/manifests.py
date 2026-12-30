@@ -12,7 +12,7 @@ PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 METHOD_ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
 
 HttpMethod = Literal["GET", "POST", "PUT", "DELETE", "PATCH"]
-OptionType = Literal["string", "number", "boolean", "select"]
+OptionType = Literal["string", "textarea", "number", "boolean", "select"]
 
 
 class ManifestError(Exception):
@@ -129,6 +129,33 @@ class VisibilityCondition(BaseModel):
         return value
 
 
+class RuntimeResources(BaseModel):
+    memory_mb: float = Field(default=0, ge=0)
+    disk_mb: float = Field(default=0, ge=0)
+    network_mb: float = Field(default=0, ge=0)
+
+
+class BuildResources(BaseModel):
+    memory_mb: float = Field(default=0, ge=0)
+    disk_mb: float = Field(default=0, ge=0)
+    network_mb: float = Field(default=0, ge=0)
+    layers: int = Field(default=0, ge=0)
+
+
+class ResourcesManifest(BaseModel):
+    runtime: RuntimeResources = Field(default_factory=RuntimeResources)
+    build: BuildResources = Field(default_factory=BuildResources)
+
+    def build_memory_bytes(self) -> int:
+        return int(self.build.memory_mb * 1024 * 1024)
+
+    def download_bytes(self) -> int:
+        return int(self.build.network_mb * 1024 * 1024)
+
+    def runtime_memory_bytes(self) -> int:
+        return int(self.runtime.memory_mb * 1024 * 1024)
+
+
 class OptionsManifest(BaseModel):
     options: list[OptionField] = Field(default_factory=list)
 
@@ -147,7 +174,7 @@ class OptionsManifest(BaseModel):
 
 
 def value_matches(field: OptionField, value: Any) -> bool:
-    if field.type == "string":
+    if field.type in ("string", "textarea"):
         return isinstance(value, str)
     if field.type == "number":
         return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -170,6 +197,7 @@ class PluginManifest:
     dependencies: list[str]
     recommends: list[str]
     options: OptionsManifest
+    resources: ResourcesManifest | None = None
 
 
 def _read_json(path: Path) -> Any:
@@ -191,6 +219,15 @@ def _load_name_list(path: Path) -> list[str]:
     if invalid:
         raise ManifestError(f"{path.name}: invalid plugin names: {', '.join(invalid)}")
     return list(dict.fromkeys(data))
+
+
+def _load_resources(path: Path) -> ResourcesManifest | None:
+    if not path.is_file():
+        return None
+    try:
+        return ResourcesManifest.model_validate(_read_json(path))
+    except ValidationError as exc:
+        raise ManifestError(f"{path.name}: {exc}") from exc
 
 
 def load_plugin_manifest(plugin_dir: Path) -> PluginManifest:
@@ -219,4 +256,5 @@ def load_plugin_manifest(plugin_dir: Path) -> PluginManifest:
         dependencies=_load_name_list(plugin_dir / "dependencies.json"),
         recommends=_load_name_list(plugin_dir / "recommends.json"),
         options=options,
+        resources=_load_resources(plugin_dir / "resources.json"),
     )
