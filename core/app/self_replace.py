@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import os
+import sys
 import time
 import uuid
 
@@ -87,9 +88,15 @@ def replace_container(client, name: str, image: str) -> None:
     client.containers.get(backup_name).remove(force=True)
 
 
-def main() -> None:
-    import sys
+def prune_dangling_images(client) -> None:
+    try:
+        client.images.prune(filters={"dangling": True})
+    except Exception as exc:
+        # pruning is best-effort and must not undo a successful core replacement
+        print(f"failed to prune dangling images: {exc}", file=sys.stderr)
 
+
+def main() -> None:
     if len(sys.argv) != 3:
         raise SystemExit("usage: python -m app.self_replace <container> <image>")
     name, image = sys.argv[1], sys.argv[2]
@@ -98,7 +105,9 @@ def main() -> None:
         time.sleep(delay)
     import docker
 
-    replace_container(docker.from_env(), name, image)
+    client = docker.from_env()
+    replace_container(client, name, image)
+    prune_dangling_images(client)
 
 
 if __name__ == "__main__":

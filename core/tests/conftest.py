@@ -48,9 +48,15 @@ class FakeEngine:
         self.containers: dict[str, str] = {}
         self.failing_builds = set(failing_builds)
         self.failing_runs = set(failing_runs)
+        self.failing_prune = False
 
     def ensure_network(self) -> None:
         self.calls.append(("ensure_network",))
+
+    def prune_images(self) -> None:
+        self.calls.append(("prune_images",))
+        if self.failing_prune:
+            raise RuntimeError("prune boom")
 
     def build_image(self, context_dir: Path, tag: str) -> None:
         plugin = context_dir.name
